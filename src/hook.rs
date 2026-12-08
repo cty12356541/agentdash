@@ -59,7 +59,6 @@ const TRANSCRIPT_TAIL_BYTES: u64 = 65_536;
 /// hook 子命令入口(W7-001):`agentdash hook [--host <name>] <event>`——旗标
 /// 与事件名顺序容忍;`host` 显式传入时盖到本进程产出的每条事件上(多宿主
 /// 归属,未传则字段省略,向后兼容)。恒退 0。
-#[must_use]
 pub fn run(rest: &[String]) -> ExitCode {
     let mut host: Option<String> = None;
     let mut event: Option<String> = None;
