@@ -33,7 +33,7 @@
 ## 1. 目录约定
 
 约定目录 `<repo>/.agentdash/`,落盘根目录解析优先级:
-1. 载荷顶层非空 `cwd`;
+1. 载荷顶层非空 `cwd`。Codex 在 Git 工作树的子目录执行时，事件写入最近的工作树根目录，验证归因保留实际执行目录。
 2. 载荷顶层 `workspacePaths` 字符串数组(Antigravity 等多根工作区:若含 >1 个根,优先从工具参数提取目标路径/命令提示并按组件边界最长前缀匹配根目录;未命中时优先选取首个已存在 `.agentdash` 子目录的根路径,否则取首个非空路径);
 3. 进程当前工作目录。
 
@@ -45,6 +45,7 @@
 | `events.jsonl` | `agentdash hook` | 会话事件流,一行一 JSON 追加写(§3、§4) |
 | `config.json` | 人或 agent(可选) | 用户自定义验证门词表(§6) |
 | `pending_gate.json` | hook | 在途 gate 交接暂存,槽位数组(§4.5);内部文件,格式跨进程兼容 |
+| `.scope-key` | hook | 本地归因密钥，供命令和工作目录生成不透明标识。仅本机保留，Unix 文件权限为 `0600` |
 | `.lock` | hook / 写回 / 归档 | 跨进程文件锁 |
 | `events.jsonl.1` | hook | 轮转代(§4.6) |
 | `waves/index.json` | `agentdash archive` | 波次归档目录索引(`$schema: agentdash.waves.index.v1`,可自愈) |
@@ -55,6 +56,7 @@
   `agentdash archive` 为多文件事务,采用 **5s 严判锁**,超时退 `1` 绝不无锁写入。
 - **轮转**:`events.jsonl` 严格超过 5MB 时滚动为 `events.jsonl.1`(单代保留,新轮转覆盖
   旧 `.1`);任何失败静默——轮转缺失只损失历史留存,不阻塞追加。
+  面板、摘要与统计按旧代到当前代的顺序重放保留的事件。
 
 ## 2. `ledger.json`(任务台账)
 
@@ -161,9 +163,12 @@
 | `state` | **是** | `running` / `passed` / `failed` | 未知或缺省 → 残缺行 |
 | `detail` | 否 | 自由文本(≤80 字符) | 摘要;终态行落盘 |
 | `exit` | 否 | 数字或 `null` | 退出码证据;`running` 在途行无此字段;`null`/缺失 = exit 不可知 |
+| `gate_scope` | 否 | 不透明字符串 | 同一验证命令和工作目录的本地归因标识，随在途和终态事件写入 |
 | `ts` / `host` / `session_id` | 否 | | 公共字段(§3.2) |
 
-**折叠语义**:同名 `gate` 后到状态覆盖先到(每门名一个终态槽);`running` 表示在途。
+**折叠语义**:同门名、宿主、会话和 `gate_scope` 的重试按到达顺序取最新状态。
+面板按门名展示最需要处理的结果，优先级依次是失败、未知、在途、通过。
+旧事件缺少归因标识时，保留在其对应的遗留范围内。
 **对账锚**:最近一次 `passed` 行的 `ts`(全窗有效,供 §2.6 物证核对);**无 `ts` 的
 `passed` 行销毁既有锚**——当前证据说不了谎,也不借旧证。
 
@@ -172,14 +177,13 @@
 | 字段 | 必填 | 词表 | 语义 |
 |---|---|---|---|
 | `event` | **是** | `dispatched` / `completed` | 未知或缺省 → 残缺行 |
-| `who` | dispatched 必填 | 代理名 | **主键**;`completed` 可缺省(→ 推断配对,§3.4) |
-| `task` | 否 | ≤80 字符 | 可选注记;宿主 `SubagentStop` 载荷天然无 task,只发 `who` 即满足重放契约 |
+| `who` | dispatched 必填 | 代理名 | 显示名及旧事件的配对依据 |
+| `agent_id` | 否 | 宿主标识 | 同宿主和会话内的派发与完成配对 |
+| `task` | 否 | ≤80 字符 | 兼容既有事件中的注记 |
 | `ts` / `host` / `session_id` | 否 | | 公共字段(§3.2) |
 
-**主键语义**:`dispatched` 按 `who` 首见入表(同 `who` 再派只刷新 `task` 注记;
-`first_seen`/`host` 保留**首见**不覆盖;再派同时复活被推断完成的行并清空 `completed_at`);
-`completed` 按 `who` 移除(与 `task` 注记无关);未在册 `who` 的 `completed`(幽灵)不产生表变更,
-该行仍计生效并入事件尾。
+**主键语义**:具备 `agent_id` 的事件在同一宿主和会话内按 ID 配对。
+缺少 ID 的遗留事件使用同归属范围内的代理名或匿名推断(§3.4)。
 
 #### `tool`(工具回执)
 
@@ -188,7 +192,7 @@
 | `tool` | **是** | 工具名(小写) | 缺失 → 残缺行 |
 | `phase` | **是** | `start` / `end` | `end` 计数,`start` 静默忽略;缺相/未知相 → 残缺行 |
 | `exit` | 否 | 数字或 `null` | 退出码证据 |
-| `summary` | 否 | ≤80 字符 | 一行摘要 |
+| `summary` | 否 | ≤80 字符 | 兼容既有工具摘要，新事件省略原始工具输入 |
 | `ts` / `host` / `session_id` | 否 | | 公共字段(§3.2) |
 
 ### 3.2 公共字段与残缺行
@@ -211,12 +215,12 @@
 `(门名 × 宿主)` 分桶:`passed` / `failed`(带显式数字退出码)/ `unknown`(`exit` 为 `null`
 或缺失的失败折叠)各一桶——证据缺失不与真失败混计。**门折叠统计的计数单位是事件流中到达的
 每一次终态折叠事件**(`passed` / `failed` / `unknown` 每到达一行各计 1 次,`running` 在途行
-不计;不同于面板门视图按门名「后到覆盖先到」只保留最新单槽)。
+不计;面板汇总各归因范围的当前状态)。
 
 ### 3.4 无 `who` completed 的推断配对(缺省开启)
 
-- 缺 `who` 的 `completed` 行配给**最老在跑**的 `dispatched` 行(表首即派发首见序,
-  FIFO;已被推断完成的行跳过,不再吃配对)。
+- 缺 `who` 和 `agent_id` 的 `completed` 行配给可归因范围内**最老在跑**的遗留
+  `dispatched` 行(按首见序，跳过已推断完成的行)。
 - 配对行显式标注(`▶⇢✓ <who> … (inferred)`),时间戳优先显示该匿名 `completed` 行的完成时刻
   `completed_at`(缺失时回退首次派发时刻 `first_seen`,同 `who` 再派复活时清零):配对只是 FIFO
   启发,**不是实测配对**;计数走完成侧、不占在跑口径。
@@ -259,39 +263,36 @@ agentdash hook --host agy <event>
 | 事件 | 触发 | 产出行 |
 |---|---|---|
 | `posttooluse` | bash 命中验证门 | `gate` `running` 行 + 暂存槽(§4.5),同临界区写入 |
-| `posttooluse` | bash 未命中 | `tool` 行(`phase=end`,`summary`=命令本身) |
-| `posttooluse` | 非 bash 工具 | `tool` 行(`summary` 取 `tool_input` 的 `description`/`file_path`/`command`/`pattern` 首个非空) |
+| `posttooluse` | bash 未命中或非 bash 工具 | `tool` 行，包含工具标识、`phase=end` 和可用退出码 |
 | `posttooluse`(cursor) | `afterShellExecution` | 按 bash 视图走上两行(`hook_event_name` 保留宿主原名,据此 + 顶层非空 `command` 判定) |
-| `posttooluse`(agy) | `toolCall.name == "run_command"` | 取 `args.CommandLine`/`command`,按顶层 `error` → `tool_response`/`result` → `transcriptPath` 末尾 64KB 提取退出码与摘要(§4.2)走 bash 分流;缺码命中门时暂存槽附 `transcript` + `step_idx` 供 `Stop` 延迟补查 |
-| `posttooluse`(agy) | 其余非空 `toolCall.name` | `tool` 行(`summary` 取 `Path`/`TargetFile`/`SearchPath`/`toolSummary`/`Query`/`query`/`Role`/`Url`/`CommandLine` 首个非空;带顶层 `error` 时记 `exit=1`) |
-| `posttoolusefailure` | 命令可归因 + 命中验证门 | 顶替同池在途槽为新证据(位置不变,并清掉延迟 `transcript` 键);无在途槽 → 补 `running` 行 + 槽原子对;命令不可得或非门 → **零写入**(宁缺毋造) |
-| `pretooluse` | 工具 ∈ `Task`/`Agent`/`invoke_subagent` | `agent` `dispatched`(`Task`/`Agent` 取 `agentType`/`subagent_type`/`name` 与 `description`;`invoke_subagent` 取 `args.Role`/`TypeName` 与 `args.Prompt`,截 80,`who` 缺省 `agent`,`task` 缺省省略);其余工具零写入 |
-| `subagentstart` | 原生派发事件(codex/cursor/dsh 等) | `agent` `dispatched`(`who` = `agent_type`/`agent_name`/`subagent_type`/`who` 首个非空,缺省 `agent`;无 `task`,不臆造) |
-| `subagentstop` | 子代理结束 | `agent` `completed`(`who` = `agent_name`/`subagent_type`/`who` 透传;载荷无身份则省略 `who`),并折叠该子会话池的在途 gate 槽 |
+| `posttooluse`(agy) | `toolCall.name == "run_command"` | 取 `args.CommandLine`/`command`。优先用宿主错误和结构化回执中的退出码，有确切步号时可查 `transcriptPath` 末尾 64KB。待补查的验证门保存 `transcript` 和 `step_idx` |
+| `posttooluse`(agy) | 其余非空 `toolCall.name` | `tool` 行，带顶层 `error` 时记 `exit=1` |
+| `posttoolusefailure` | 命令可归因 + 命中验证门 | 当宿主、会话和命令范围对应唯一未知结果槽时补入退出码。其他可归因的失败单独记一笔 |
+| `pretooluse` | 工具 ∈ `Task`/`Agent`/`invoke_subagent` | `agent` `dispatched`，记录代理显示名及归因数据；其余工具零写入 |
+| `subagentstart` | 原生派发事件(codex/cursor/dsh 等) | `agent` `dispatched`，透传可用的 `agent_id` |
+| `subagentstop` | 子代理结束 | `agent` `completed`，透传可用的 `agent_id`。Codex 父会话的在途验证门由该会话的 `Stop` 折叠 |
 | `stop` | 会话回合结束 | 折叠**本会话池**在途槽(§4.3、§4.4;含 Antigravity 暂存 `transcript` 延迟补查);`--host agy` 且 `fullyIdle: true` 时另在锁内有界扫描 `events.jsonl`(≤5MB),若存在未闭合派发且本 `conversationId` 非派发方、未发过完成事件,则补记一条匿名 `agent` `completed`(由 §3.4 配对闭合) |
 
 ### 4.2 退出码提取(response 与轨迹视图)
 
-- **字符串 response**(DSH 桥渲染契约):尾部标记 `\n[exit code: N]` → `N`;
+- **DeepSeek DSH 桥字符串 response**:尾部标记 `\n[exit code: N]` → `N`;
   `\n[killed by signal: X]` → `130`;**两者皆无 = 干净退出 0**。标记须锚定整串尾,
   正文中段的同形文本不受影响;标记独占全串的退化形(`[exit code: N]` 前无正文)亦认。
+- **Codex 字符串 response**:统一终端传入输出正文，该回执的退出码为 `unknown`。
+  命令自己打印的状态文字也属正文。
 - **对象 response**:`interrupted: true` → `130`;顶层 `status`/`exit_code`/`exit` 首个整数;
   嵌套 `metadata` 对象的 `exit`/`exit_code`/`exitCode`/`status` 首个整数(`opencode` 结构化输出,W13);
   `is_error: true` → `1`;全缺 → `null`(落盘为 `null`,不臆造 0)。
 - **Antigravity 有界 `transcript.jsonl` 提取**(W14-01):顶层非空 `error` 优先提取非零退出码
   (`Exit code N` / `Command exited with code N` / `exit status N`,无码或 0 落 `1`);否则定位
-  `transcriptPath` 文件末尾至多 **64KB** 逆序扫描 JSON 行,匹配 `"type": "GENERIC"`(传入 `stepIdx`
-  时要求行内 `step_index == stepIdx`),从 `"content"` 中提取 `"Command exited with code N"`(止于
-  `.`、空白或串尾)作为真实整数退出码,并取 `"Command output:"` 之后末条非空行作摘要(非零无输出兜底
-  `exit N`)。若 `PostToolUse` 触发时尚未刷盘,暂存槽记录 `transcript` + `step_idx` 于 `Stop` 折叠前
-  二次补查;仍不可得则保持 `None`。
+  `transcriptPath` 文件末尾至多 **64KB** 逆序扫描 JSON 行，匹配
+  `"type": "GENERIC"` 和确切的 `step_index`。从该步的状态标题提取
+  `"Command exited with code N"`。轨迹尚未落盘时，暂存槽记录路径和步号供 `Stop` 补查。
 - **失败事件证据链**(`posttoolusefailure`):response 显式码 > 顶层 `error`/
   `error_message` 串头 `Exit code N`(容忍 `Error: ` 前缀;**仅认非零码**——失败事件
   在场即非零证据,`Exit code 0`/非数字视同无码)> `is_interrupt: true` → `130` >
   缺码落 `1`。
-- **一行摘要**(≤80 字符,按字符截):字符串 response 取去尾标正文末非空行;对象取
-  `stdout` 末非空行,空则 `stderr`;失败侧无 response 时取 `error` 串末非空行(Antigravity
-  顶层 `error` 取首条非空行)。
+- **落盘摘要**使用退出状态生成，例如 `exit 101`。原始参数、重定向内容和输出正文留在宿主回执中。
 
 ### 4.3 折叠语义(Stop → 终态)
 
@@ -299,24 +300,21 @@ agentdash hook --host agy <event>
 
 | 暂存 `exit` | 折叠终态 |
 |---|---|
-| `0` | `passed`(detail 原样) |
-| 非零(含 130) | `failed`(detail 原样) |
-| `null` / 缺失 | `failed` + detail 尾注 `(exit unknown)`(detail 空则单独 `(exit unknown)`)——宁可误报失败,不虚报通过 |
+| `0` | `passed`，摘要为 `exit 0` |
+| 非零(含 130) | `failed`，摘要为相应退出码 |
+| `null` / 缺失 | `failed`，显示 `unknown` |
 
 ### 4.4 会话池归属(W11-001 / W14-01)
 
 - 载荷会话标识取顶层 `session_id` 优先,缺席回退 `conversationId`(trim 后非空)→ 槽位记录
   `session` 字段;缺席或纯空白 → 不落字段,即 **default 池**(与遗留格式同形,零迁移)。
-- **配对谓词与空白槽位规则**:槽位无 `session` 字段,**或槽位上 `session` 为空串/纯空白字符串时,
-  一律视同无字段(`default` 池)** → 任意会话的 `Stop` 均可折叠、均可顶替(防手写或脏档残留为永久孤儿槽);
-  槽位含非空 `session` → 仅同会话的 `Stop`/`PostToolUseFailure` 可折叠、可顶替。
-- `stop` 折叠只动本池:他会话在途槽**原位写回**暂存,由其归属会话的 Stop 折叠;治并发
-  会话互相污染退出证据。
+- 未填写或只有空白的会话归入旧默认范围。兼容的 `Stop` 可折叠默认范围的槽，并保留其原有归属。
+- 已填写归属的槽由相应宿主和会话的 `Stop` 折叠，其余槽继续保留。失败回执按宿主、会话和命令范围补证。
 
 ### 4.5 `pending_gate.json`(交接暂存)
 
-- 槽位数组,每槽 `{"gate", "exit", "detail"}`(+ 会话自报时的 `"session"`,以及 Antigravity
-  `exit=null` 待补查时的 `"transcript"` 与可选 `"step_idx"`);同刻多个在途 gate 各占一槽。
+- 槽位数组，每槽包含 `"gate"`、`"exit"`，可含 `"session"`、`"host"`、`"gate_scope"`，以及 Antigravity
+  `exit=null` 待补查时的 `"transcript"` 与 `"step_idx"`。同时进行的验证各占一槽。
 - 旧单对象格式读入兼容(包一层成单槽);其余(损坏/缺失)视为空——折叠不产生幽灵
   事件。
 - `stop` 无论解析成败都**消费删除**暂存(写回失败按降级铁律整体消费——折叠仍只做
@@ -339,11 +337,10 @@ agentdash hook --host agy <event>
 | claude-code | `tool_response` 对象仅 `stdout`/`stderr`/`interrupted`/`isImage`/`noOutputExpected` 五键、**无退出码字段** → 绿门如实折叠 `failed (exit unknown)` | 命令失败不触发 `PostToolUse`,改发 `PostToolUseFailure`(无 `tool_response`):真码在顶层 `error` 串头 `Exit code N`(仅认非零;101 实证),中断 130,缺码 1 |
 | zcode | 对象 `tool_response` 无退出码键 → 绿侧 unknown | `PostToolUseFailure` 已注册,走 §4.2 失败证据链 |
 | cursor | `afterShellExecution` 合成视图仅 `stdout` → 绿侧 unknown | `postToolUseFailure` 已注册(顶层 `command` 归因),走 §4.2 失败证据链 |
-| codex | 通用提取链(§4.2)按载荷如实落盘,有码则真码、无码则 unknown | 同左 |
+| codex | 对象回执提供显式退出码时可核验；统一终端的纯文本回执显示 unknown | 同左 |
 
 - 消费端可凭 `exit` 是否为数字区分「真失败」与「证据缺失」(stats 面 `failed`/`unknown`
-  分桶);绿侧 `passed` 的可达性取决于宿主:需真码的宿主可让命令回显 `$?` 或采用
-  字符串尾契约。
+  分桶)。需要核验纯文本回执时，使用宿主终端提供的实际进程退出码。
 - **渲染语义(W12-009 / W14-06)**:`state=failed` 且 `exit=null` 的折叠在观测面统一渲染为
   `unknown` 第三态(不占真失败色,有码真失败保持 `✗`):
   - `panel` / `digest`:渲染暗色 `? <gate> · <detail> (unknown)`(剥离原 detail 尾部 `(exit unknown)` 防双注);
@@ -354,7 +351,7 @@ agentdash hook --host agy <event>
   - 声明式 `milestones[].tasks` 波次过滤(W14-06):`↑`/`↓` 切换波次时,若当前里程碑声明了非空 `milestones[].tasks`,按任务 `id` 精确匹配过滤(兼容跨车道异构任务编号);仅当 `tasks` 为空时回退 `wave` 前缀段匹配(`W2` 匹配 `W2-003`,不吃 `W25-T1`);无里程碑或全不匹配时回退显示全量任务。
   - `watch --no-infer`(W14-06):常驻与 `--once` 视图支持 `--no-infer`(任意参数位),与 `render`/`oneline` 严格配对口径完全一致。
 - **宽 DAG 动态字符画布宽度(W14-02)**:`render graph`(`--format ansi` 及 TUI 图视图)按拓扑布局最右节点动态计算字符画布列宽 `(max_col + 2).max(width).max(4)`,移除早期 240 列硬上限,多车道宽波次右侧节点框与连线永不静默截断。
-- **`render digest --strict` 完整性退出码(W14-04 / W12-delta B①)**:`--strict` 在存在任一失败验证门(`state == "failed"`,含 `unknown`)、`blocked` 任务**或任一降级/事件警告(`warnings > 0`,含缺失/损坏 `ledger.json`、损坏 `milestones`、无 `profile` 富态、残缺事件行、推断配对汇总警告)** 时退出 `1`,全净时退出 `0`。
+- **`render digest --strict` 完整性退出码**:在途、失败、未知的验证门、`blocked` 任务，或任何降级及事件警告都会使检查退出 `1`。同名门在不同归因范围内分别判定。
 - **七宿主注册面参考**:
   - `claude-code`:五事件(`PostToolUse` / `PostToolUseFailure` / `PreToolUse(Task|Agent)` / `SubagentStop` / `Stop`);
   - `cursor`:五事件(`afterShellExecution` / `postToolUseFailure` / `subagentStart` / `subagentStop` / `stop`);
@@ -395,17 +392,12 @@ agentdash hook --host agy <event>
 | `npm-test` | `npm test` |
 | `gh-pr-checks` | `gh pr checks` |
 
-### 6.2 匹配语义(词序列机)
+### 6.2 匹配语义
 
-- 词须在命令里**连续**出现且**词边界完整**(`cargo testing` 不匹配 `cargo-test`;
-  `仪表盘cargo` 不产生伪边界);词间只容一段空白或前后可围空白的一枚 `&&`/`;`,
-  **不跨任何中间 token**(`npm run test` 不匹配 `npm-test`,
-  `go build ./... && test` 不匹配 `go-test`)。
-- 后段连续即命中:`cargo build && cargo test` 匹配 `cargo-test`;
-  `cd x && cargo clippy -- -D warnings` 匹配 `cargo-clippy`。
-- 首词多处出现时回溯重试:`cargo; cargo test` 命中后段。
-- 词字符 = ASCII 字母数字、`_` 及 ≥0x80 字节(UTF-8 连续字节,CJK 相邻等价
-  `\w` 语义)。
+- 验证门词表匹配一条简单命令开头的连续参数，例如独立执行的 `cargo test --locked`。
+- 通过宿主工具的工作目录参数选择项目目录。Shell 复合命令、管道、重定向以及帮助、
+  列表、仅构建等调用保留为普通工具事件。
+- 验证门记录这次调用的结果。验收还需核对执行的测试范围和实际工具回执。
 
 ## 7. 第三方宿主接入清单
 

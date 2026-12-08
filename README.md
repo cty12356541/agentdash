@@ -58,12 +58,18 @@ hook 运行时直调 PATH 上的 `agentdash`;缺失时先补二进制(`cargo ins
 统一由 hook 二进制归一处理。**gate 终态证据按宿主载荷能力如实分级(真机实测入册)**:
 deepseek(DSH 桥 `[exit code: N]` 字符串尾契约)、opencode(`metadata.exit`,W13)与
 antigravity(`transcript.jsonl` 末尾有界 64KB 扫描 `"Command exited with code N"` + `Stop`
-延迟补查,W14)双侧折叠真实退出码;claude-code 的 PostToolUse `tool_response` 仅
+延迟补查,W14)双侧折叠真实退出码。Codex 的统一终端只把输出正文传给
+`PostToolUse` 时，验证门显示 `unknown`，应通过实际工具回执确认退出码。
+claude-code 的 PostToolUse `tool_response` 仅
 `stdout/stderr/interrupted/isImage/noOutputExpected` 五键、**无退出码字段**(W11-002 捕获原文),
 绿门禁只能如实折叠 `failed (exit unknown)`(面板/摘要/详情渲染为暗色 `? … unknown` 第三态),
 不臆造 0;失败侧 `PostToolUseFailure` 事件(W9-003;zcode/cursor/claude-code 注册)与在途 gate
 配对后升级真证据——claude 真码在顶层 `error` 串头 `Exit code N`(解析非零码入账,缺码落 1、
 中断 130),不再挂尾注。
+
+验证门归因到单独执行的命令。跨会话和不同命令的结果分别保留，实时摘要读取当前
+事件流和上一轮转代。`--strict` 遇到在途、失败或未知的验证门时退出非零。
+新写入的工具事件只保留工具标识、状态和归因所需字段，命令参数和输出正文留在宿主回执中。
 
 **一键巡检**:`bash scripts/verify-kits.sh` 在临时目录对**七套 kit** 各跑一遍安装
 体验证(全新安装产物 → 已装钩子命令端到端事件落盘、JSON 回执与 host 归属 → 二次安装

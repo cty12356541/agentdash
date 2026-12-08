@@ -58,10 +58,8 @@ pub fn run_dir(dir: &Path, host: Option<&str>) -> ExitCode {
     let model = if let Some(from_meta) = model_from_wave_meta(&meta_path) {
         from_meta
     } else {
-        match fs::read_to_string(dir.join(EVENTS_NAME)) {
-            Ok(text) => events::replay(text.lines().map(str::to_owned)),
-            Err(_) => events::EventModel::default(),
-        }
+        let (lines, _) = events::read_live_lines(dir, &mut Vec::new());
+        events::replay(lines.into_iter())
     };
     let ledger = fs::read_to_string(dir.join(LEDGER_NAME)).ok();
     // 空态口径:零生效事件且无台账 → 单行空态,不出表;台账在场则照出 ③ 周转表

@@ -5,8 +5,10 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::contract::{self, TaskState};
-use crate::events::{self, EventModel};
-use crate::hook::agy_transcript_outcome;
+use crate::events::{self, AgentKey, EventModel, EventScope, GateKey, RawEvent};
+use crate::hook::{agy_transcript_outcome, private_file};
 use crate::model::{self, GateStatus, normalize_wave_id, rfc3339_to_secs, ts_now};
 use crate::render::{self, display_width, render_digest, unattested_done};
 use crate::stats;
@@ -441,7 +443,10 @@ pub fn archive_wave(repo: &Path, opts: &ArchiveOptions) -> Result<ArchiveReceipt
         // Step 1 & 2: 双代事件合并与三层波次窗口切片
         let archived_at = ts_now();
         let seal_now_secs = rfc3339_to_secs(&archived_at).unwrap_or(0);
-        let merged_lines = read_and_merge_generations(&dash_dir);
+        let mut source_warnings = Vec::new();
+        let (live_lines, had_live_events) =
+            events::read_live_lines(&dash_dir, &mut source_warnings);
+        let merged_lines = index_event_lines(live_lines);
         let target_upper_secs = estimate_target_upper_secs(&parsed_ledger, existing_dir.as_deref());
         let prev_wm = prior_sibling_watermark(&waves_root, &wave_id, target_upper_secs);
         let (window_start_secs, window_end_secs, window_source) =
@@ -455,7 +460,7 @@ pub fn archive_wave(repo: &Path, opts: &ArchiveOptions) -> Result<ArchiveReceipt
             opts.infer,
         );
 
-        // Step 3: --force 重封存时按多重集保序合并旧归档事件并按时间戳稳定排序
+        // Step 3: --force 重封存时按多重集保序合并旧归档事件
         if let Some(ref prev_dir) = existing_dir
             && let Ok(old_ev_text) = fs::read_to_string(prev_dir.join("events.jsonl"))
         {
@@ -491,6 +496,9 @@ pub fn archive_wave(repo: &Path, opts: &ArchiveOptions) -> Result<ArchiveReceipt
             &sliced_lines,
             &window_source,
             unresolved_pending,
+            had_live_events,
+            source_warnings,
+            &merged_lines,
             window_end_secs,
             opts,
         );
@@ -501,12 +509,12 @@ pub fn archive_wave(repo: &Path, opts: &ArchiveOptions) -> Result<ArchiveReceipt
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct IndexedEventLine {
     raw: String,
     effective_ts: u64,
     seq: usize,
-    parsed: Option<Value>,
+    parsed: Option<RawEvent>,
 }
 
 /// 在临时目录写入六件套、执行 `--strict` 校验、回读验证 JSON 并执行三步原子目录交换。
@@ -524,17 +532,18 @@ fn populate_and_commit_staging(
     sliced_lines: &[String],
     window_source: &str,
     unresolved_pending: usize,
+    had_live_events: bool,
+    source_warnings: Vec<String>,
+    merged_lines: &[IndexedEventLine],
     window_end_secs: u64,
     opts: &ArchiveOptions,
 ) -> Result<ArchiveReceipt, WaveError> {
     fs::write(staging_dir.join("ledger.json"), archive_ledger_text)
         .map_err(|e| WaveError::Io(e.to_string()))?;
 
-    let had_live_events = dash_dir.join("events.jsonl").is_file()
-        || dash_dir.join("events.jsonl.1").is_file()
-        || !sliced_lines.is_empty();
+    let had_live_events = had_live_events || !sliced_lines.is_empty();
     if had_live_events {
-        fs::write(staging_dir.join("events.jsonl"), events_content)
+        write_private(&staging_dir.join("events.jsonl"), events_content)
             .map_err(|e| WaveError::Io(e.to_string()))?;
     }
 
@@ -543,9 +552,11 @@ fn populate_and_commit_staging(
     let event_model = events::replay_infer(sliced_lines.iter().cloned(), opts.infer);
     let mut wave_dash = model::merge_wave_opts(repo, staging_dir, opts.infer);
     archived_at.clone_into(&mut wave_dash.generated_at);
+    let live_events_readable = source_warnings.is_empty();
+    wave_dash.warnings.extend(source_warnings);
 
     if !had_live_events {
-        fs::write(staging_dir.join("events.jsonl"), events_content)
+        write_private(&staging_dir.join("events.jsonl"), events_content)
             .map_err(|e| WaveError::Io(e.to_string()))?;
     }
 
@@ -562,7 +573,7 @@ fn populate_and_commit_staging(
     );
     let svg_text = render::graph::render_graph_svg(&wave_dash);
 
-    fs::write(staging_dir.join("digest.txt"), &digest_text)
+    write_private(&staging_dir.join("digest.txt"), &digest_text)
         .map_err(|e| WaveError::Io(e.to_string()))?;
     fs::write(staging_dir.join("stats.txt"), &stats_text)
         .map_err(|e| WaveError::Io(e.to_string()))?;
@@ -585,7 +596,7 @@ fn populate_and_commit_staging(
         "{}\n",
         serde_json::to_string_pretty(&meta).map_err(|e| WaveError::Io(e.to_string()))?
     );
-    fs::write(staging_dir.join("meta.json"), &meta_pretty)
+    write_private(&staging_dir.join("meta.json"), &meta_pretty)
         .map_err(|e| WaveError::Io(e.to_string()))?;
 
     let check_ledger = fs::read_to_string(staging_dir.join("ledger.json"))
@@ -605,8 +616,8 @@ fn populate_and_commit_staging(
 
     let _ = rebuild_and_write_index(waves_root, archived_at);
 
-    if opts.retention == EventRetention::Prune {
-        prune_live_events(dash_dir, window_end_secs);
+    if opts.retention == EventRetention::Prune && live_events_readable {
+        prune_live_events(dash_dir, merged_lines, window_end_secs, opts.infer);
     }
 
     Ok(ArchiveReceipt {
@@ -809,205 +820,179 @@ fn find_existing_wave_dir(waves_root: &Path, wave_id: &str) -> Option<PathBuf> {
     None
 }
 
-/// 逆序查找 `events.jsonl` / `events.jsonl.1` 中与 `gate` 匹配的最近一条 `running` 门事件的 `host`。
-fn infer_running_gate_host(dash_dir: &Path, gate: &str, session: Option<&str>) -> Option<String> {
-    for name in ["events.jsonl", "events.jsonl.1"] {
-        let Ok(text) = fs::read_to_string(dash_dir.join(name)) else {
-            continue;
-        };
-        let mut fallback: Option<String> = None;
-        for line in text.lines().rev() {
-            let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            if val.get("kind").and_then(Value::as_str) != Some("gate")
-                || val.get("state").and_then(Value::as_str) != Some("running")
-                || val.get("gate").and_then(Value::as_str) != Some(gate)
-            {
-                continue;
-            }
-            let Some(host) = val
-                .get("host")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let line_sid = val
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if session.is_some() && line_sid == session {
-                return Some(host.to_owned());
-            }
-            if fallback.is_none() {
-                fallback = Some(host.to_owned());
-            }
-        }
-        if fallback.is_some() {
-            return fallback;
-        }
-    }
-    None
+fn pending_slots(path: &Path) -> Option<Vec<Value>> {
+    let raw = fs::read_to_string(path).ok()?;
+    Some(match serde_json::from_str::<Value>(&raw).ok()? {
+        Value::Array(slots) => slots,
+        slot @ Value::Object(_) => vec![slot],
+        _ => return None,
+    })
 }
 
-/// 冲刷 `pending_gate.json` 中已带明确退出码(或可从 Antigravity `transcript` 补查)的槽位到 `events.jsonl`,
-/// 返回剩余未决(`exit == null`)槽位数。
-#[allow(clippy::too_many_lines)]
+fn field<'a>(slot: &'a Value, name: &str) -> Option<&'a str> {
+    slot.get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn pending_key(slot: &Value) -> Option<GateKey> {
+    Some(GateKey::new(
+        field(slot, "gate")?,
+        EventScope::new(field(slot, "host"), field(slot, "session")),
+        field(slot, "gate_scope"),
+    ))
+}
+
+/// Older pending slots may omit the host. Retain an exact hostless match
+/// or infer an owner only when a single still-running host matches.
+fn infer_running_gate_host(
+    lines: &[IndexedEventLine],
+    pending: &GateKey,
+) -> Result<Option<String>, ()> {
+    let mut seen = HashSet::new();
+    let mut hosts = HashSet::new();
+    for line in lines.iter().rev() {
+        if let Some(event) = line.parsed.as_ref().filter(|event| event.kind == "gate")
+            && let Some(key) = event.gate_key()
+            && same_gate_and_session(&key, pending)
+            && matches!(
+                event.state.as_deref(),
+                Some("running" | "passed" | "failed")
+            )
+            && seen.insert(key.scope.host.clone())
+            && event.state.as_deref() == Some("running")
+        {
+            if key.scope.host.is_none() {
+                return Ok(None);
+            }
+            hosts.insert(key.scope.host);
+        }
+    }
+    if hosts.len() > 1 {
+        return Err(());
+    }
+    Ok(hosts.into_iter().next().flatten())
+}
+
+fn same_gate_and_session(a: &GateKey, b: &GateKey) -> bool {
+    a.name == b.name && a.scope.session == b.scope.session && a.command == b.command
+}
+
+fn open_private(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    private_file(options.open(path)?)
+}
+
+fn write_private(path: &Path, content: &str) -> io::Result<()> {
+    let mut file = open_private(path, OpenOptions::new().create(true).write(true))?;
+    file.set_len(0)?;
+    file.write_all(content.as_bytes())
+}
+
+/// 冲刷有退出证据的暂存门；未决或写入未成功的槽位保留。
 fn flush_ready_pending_gates(dash_dir: &Path) -> usize {
     let pending_path = dash_dir.join("pending_gate.json");
-    let Some(raw) = fs::read_to_string(&pending_path).ok() else {
+    let Some(slots) = pending_slots(&pending_path) else {
         return 0;
     };
-    let slots = match serde_json::from_str::<Value>(&raw).ok() {
-        Some(Value::Array(items)) => items,
-        Some(obj @ Value::Object(_)) => vec![obj],
-        _ => {
-            let _ = fs::remove_file(&pending_path);
-            return 0;
-        }
+    let live_lines = if slots.iter().any(|slot| field(slot, "host").is_none()) {
+        let (lines, _) = events::read_live_lines(dash_dir, &mut Vec::new());
+        index_event_lines(lines)
+    } else {
+        Vec::new()
     };
     let mut remaining = Vec::new();
-    let mut appended_lines = Vec::new();
+    let mut output = None;
     for slot in slots {
-        let gate = slot.get("gate").and_then(Value::as_str).unwrap_or_default();
-        if gate.is_empty() {
+        let Some(mut key) = pending_key(&slot) else {
             continue;
+        };
+        let exit = slot.get("exit").and_then(Value::as_i64).or_else(|| {
+            agy_transcript_outcome(
+                field(&slot, "transcript")?,
+                slot.get("step_idx").and_then(Value::as_i64),
+            )
+            .map(|(code, _)| code)
+        });
+        let Some(code) = exit else {
+            remaining.push(slot);
+            continue;
+        };
+        if key.scope.host.is_none() {
+            let Ok(host) = infer_running_gate_host(&live_lines, &key) else {
+                remaining.push(slot);
+                continue;
+            };
+            key.scope.host = host;
         }
-        let mut exit = slot.get("exit").and_then(Value::as_i64);
-        let mut detail = slot
-            .get("detail")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if exit.is_none()
-            && let Some(tp) = slot
-                .get("transcript")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            && let Some((recovered_code, recovered_detail)) =
-                agy_transcript_outcome(tp, slot.get("step_idx").and_then(Value::as_i64))
+        let mut event = json!({
+            "ts": ts_now(),
+            "kind": "gate",
+            "gate": key.name,
+            "state": if code == 0 { "passed" } else { "failed" },
+            "exit": code,
+            "detail": format!("exit {code}"),
+        });
+        if let Some(host) = key.scope.host {
+            event["host"] = Value::String(host);
+        }
+        if let Some(session) = key.scope.session {
+            event["session_id"] = Value::String(session);
+        }
+        if let Some(scope) = key.command {
+            event["gate_scope"] = Value::String(scope);
+        }
+        let output = output.get_or_insert_with(|| {
+            open_private(
+                &dash_dir.join("events.jsonl"),
+                OpenOptions::new().create(true).append(true),
+            )
+        });
+        if output
+            .as_mut()
+            .ok()
+            .is_none_or(|file| writeln!(file, "{event}").is_err())
         {
-            exit = Some(recovered_code);
-            if !recovered_detail.is_empty() || detail.is_empty() {
-                detail = recovered_detail;
-            }
-        }
-        if let Some(code) = exit {
-            let state = if code == 0 { "passed" } else { "failed" };
-            let session = slot
-                .get("session")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let host = slot
-                .get("host")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| infer_running_gate_host(dash_dir, gate, session));
-            let mut ev = json!({
-                "ts": ts_now(),
-                "kind": "gate",
-                "gate": gate,
-                "state": state,
-                "exit": code,
-                "detail": detail,
-            });
-            if let Some(h) = host {
-                ev["host"] = Value::String(h);
-            }
-            if let Some(sid) = session {
-                ev["session_id"] = Value::String(sid.to_owned());
-            }
-            appended_lines.push(ev.to_string());
-        } else {
             remaining.push(slot);
         }
     }
-    let mut write_ok = true;
-    if !appended_lines.is_empty() {
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dash_dir.join("events.jsonl"))
-        {
-            for line in appended_lines {
-                if writeln!(f, "{line}").is_err() {
-                    write_ok = false;
-                }
-            }
-            if f.flush().is_err() {
-                write_ok = false;
-            }
-        } else {
-            write_ok = false;
-        }
-    }
-    if write_ok {
-        if remaining.is_empty() {
-            let _ = fs::remove_file(&pending_path);
-        } else if let Ok(text) = serde_json::to_string(&remaining) {
-            let _ = fs::write(&pending_path, text);
-        }
+    if remaining.is_empty() {
+        let _ = fs::remove_file(&pending_path);
+    } else if let Ok(text) = serde_json::to_string(&remaining) {
+        let _ = write_private(&pending_path, &text);
     }
     remaining.len()
 }
 
-/// 合并读取 `events.jsonl.1` 与 `events.jsonl`,仅消除 `.1` 尾部与当前文件头部的精确前后缀重叠(上限 64 行),
-/// 保留所有合法同秒相同事件行,并按 `(effective_ts, seq)` 稳定排序。
-fn read_and_merge_generations(dash_dir: &Path) -> Vec<IndexedEventLine> {
-    let dot1_text = fs::read_to_string(dash_dir.join("events.jsonl.1")).unwrap_or_default();
-    let curr_text = fs::read_to_string(dash_dir.join("events.jsonl")).unwrap_or_default();
-
-    let dot1_lines: Vec<&str> = dot1_text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let curr_lines: Vec<&str> = curr_text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-
-    let max_k = 64.min(dot1_lines.len()).min(curr_lines.len());
-    let overlap = (1..=max_k)
-        .rev()
-        .find(|&k| dot1_lines[dot1_lines.len() - k..] == curr_lines[..k])
-        .unwrap_or(0);
-
+/// Keep append order; timestamps determine wave membership, even when a
+/// producer's clock runs behind another producer's clock.
+fn index_event_lines(lines: Vec<String>) -> Vec<IndexedEventLine> {
     let mut last_seen_ts = 0u64;
-    let mut indexed: Vec<IndexedEventLine> = dot1_lines
+    lines
         .into_iter()
-        .chain(curr_lines.into_iter().skip(overlap))
+        .filter(|line| !line.trim().is_empty())
         .enumerate()
         .map(|(seq, raw)| {
-            let parsed = serde_json::from_str::<Value>(raw).ok();
-            let ts_secs = parsed
-                .as_ref()
-                .and_then(|v| v.get("ts"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .and_then(rfc3339_to_secs);
+            let parsed = serde_json::from_str::<RawEvent>(&raw).ok();
+            let ts_secs = match parsed.as_ref() {
+                Some(event) => event.ts.as_deref().map(str::trim).and_then(rfc3339_to_secs),
+                None => serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|value| field(&value, "ts").and_then(rfc3339_to_secs)),
+            };
             if let Some(secs) = ts_secs {
                 last_seen_ts = secs;
             }
             IndexedEventLine {
-                raw: raw.to_owned(),
+                raw,
                 effective_ts: ts_secs.unwrap_or(last_seen_ts),
                 seq,
                 parsed,
             }
         })
-        .collect();
-
-    indexed.sort_by_key(|item| (item.effective_ts, item.seq));
-    indexed
+        .collect()
 }
 
 /// 估计当前封存波次自身的时间上界(用于过滤乱序重封存时的未来波次水线)。
@@ -1136,15 +1121,51 @@ fn compute_wave_window(
     (window_start_secs, window_end_secs, source)
 }
 
-#[derive(Debug, Clone)]
-struct PreDispatch {
-    who: String,
-    raw: String,
+struct OpenDispatch<'a> {
+    key: AgentKey,
+    item: &'a IndexedEventLine,
     inferred: bool,
 }
 
-/// 按时间窗过滤事件行,并仅前插在 `window_start_secs` 前已 `dispatched` 且在窗口内闭合的子代理事件。
-#[allow(clippy::too_many_lines)]
+fn track_agent_line<'a>(
+    open: &mut Vec<OpenDispatch<'a>>,
+    item: &'a IndexedEventLine,
+    infer: bool,
+) -> Option<&'a IndexedEventLine> {
+    let event = item.parsed.as_ref().filter(|event| event.kind == "agent")?;
+    match event.event.as_deref() {
+        Some("dispatched") => {
+            let key = event.agent_key()?;
+            if let Some(entry) = open.iter_mut().find(|dispatch| dispatch.key == key) {
+                entry.item = item;
+                entry.inferred = false;
+            } else {
+                open.push(OpenDispatch {
+                    key,
+                    item,
+                    inferred: false,
+                });
+            }
+            None
+        }
+        Some("completed") => {
+            let index = event.completion_index(
+                open.iter()
+                    .map(|dispatch| (&dispatch.key, dispatch.inferred)),
+                infer,
+            )?;
+            if event.agent_key().is_some() {
+                Some(open.remove(index).item)
+            } else {
+                open[index].inferred = true;
+                Some(open[index].item)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 按时间窗过滤事件行，并保留在窗口内闭合的前序派发。
 fn slice_events_with_open_dispatches(
     merged_lines: &[IndexedEventLine],
     window_start_secs: Option<u64>,
@@ -1152,125 +1173,30 @@ fn slice_events_with_open_dispatches(
     prev_watermark: Option<u64>,
     infer: bool,
 ) -> Vec<String> {
-    let Some(start_secs) = window_start_secs else {
-        return merged_lines
-            .iter()
-            .filter(|l| l.effective_ts <= window_end_secs)
-            .map(|l| l.raw.clone())
-            .collect();
-    };
-
-    let lower_guard = prev_watermark.map_or(0, |wm| wm.saturating_add(1));
-    let mut pre_dispatches: Vec<PreDispatch> = Vec::new();
-    let mut in_window_items: Vec<&IndexedEventLine> = Vec::new();
-
+    let start = window_start_secs.unwrap_or_default();
+    let lower_guard = prev_watermark.map_or(0, |watermark| watermark.saturating_add(1));
+    let mut open = Vec::new();
+    let mut carried = HashSet::new();
     for item in merged_lines {
-        if item.effective_ts < start_secs {
-            if item.effective_ts >= lower_guard
-                && let Some(ref val) = item.parsed
-                && val.get("kind").and_then(Value::as_str) == Some("agent")
-            {
-                match val.get("event").and_then(Value::as_str) {
-                    Some("dispatched") => {
-                        if let Some(who) = val
-                            .get("who")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            if let Some(existing) = pre_dispatches.iter_mut().find(|d| d.who == who)
-                            {
-                                existing.inferred = false;
-                            } else {
-                                pre_dispatches.push(PreDispatch {
-                                    who: who.to_owned(),
-                                    raw: item.raw.clone(),
-                                    inferred: false,
-                                });
-                            }
-                        }
-                    }
-                    Some("completed") => {
-                        if let Some(who) = val
-                            .get("who")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            pre_dispatches.retain(|d| d.who != who);
-                        } else if infer
-                            && let Some(slot) = pre_dispatches.iter_mut().find(|d| !d.inferred)
-                        {
-                            slot.inferred = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if item.effective_ts <= window_end_secs {
-            in_window_items.push(item);
+        let in_window = (start..=window_end_secs).contains(&item.effective_ts);
+        if (in_window || (lower_guard..start).contains(&item.effective_ts))
+            && let Some(dispatch) = track_agent_line(&mut open, item, infer)
+            && in_window
+            && dispatch.effective_ts < start
+        {
+            carried.insert(dispatch.seq);
         }
     }
-
-    let active_pre: Vec<PreDispatch> = pre_dispatches.into_iter().filter(|d| !d.inferred).collect();
-    if active_pre.is_empty() {
-        return in_window_items.into_iter().map(|i| i.raw.clone()).collect();
-    }
-
-    // 模拟窗口内 agent 事件,仅前插在窗口内真正被 completed 闭合的前序派发
-    let mut needed_who: HashSet<String> = HashSet::new();
-    let mut sim_open: Vec<(String, bool)> =
-        active_pre.iter().map(|d| (d.who.clone(), true)).collect();
-    for item in &in_window_items {
-        let Some(ref val) = item.parsed else {
-            continue;
-        };
-        if val.get("kind").and_then(Value::as_str) != Some("agent") {
-            continue;
-        }
-        match val.get("event").and_then(Value::as_str) {
-            Some("dispatched") => {
-                if let Some(who) = val
-                    .get("who")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    && !sim_open.iter().any(|(w, _)| w == who)
-                {
-                    sim_open.push((who.to_owned(), false));
-                }
-            }
-            Some("completed") => {
-                if let Some(who) = val
-                    .get("who")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Some(pos) = sim_open.iter().position(|(w, _)| w == who) {
-                        let (w, from_pre) = sim_open.remove(pos);
-                        if from_pre {
-                            needed_who.insert(w);
-                        }
-                    }
-                } else if infer && !sim_open.is_empty() {
-                    let (w, from_pre) = sim_open.remove(0);
-                    if from_pre {
-                        needed_who.insert(w);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut out = Vec::with_capacity(needed_who.len() + in_window_items.len());
-    for d in active_pre {
-        if needed_who.contains(&d.who) {
-            out.push(d.raw);
-        }
-    }
-    out.extend(in_window_items.into_iter().map(|i| i.raw.clone()));
-    out
+    merged_lines
+        .iter()
+        .filter(|item| {
+            (start..=window_end_secs).contains(&item.effective_ts) || carried.contains(&item.seq)
+        })
+        .map(|item| item.raw.clone())
+        .collect()
 }
 
-/// `--force` 重封存时按多重集保序合并旧归档事件与新切片事件,并按 `(effective_ts, seq)` 稳定排序。
+/// `--force` 重封存时按多重集保序合并旧归档事件与新切片事件。
 fn merge_existing_and_sliced_lines(old_text: &str, sliced: &[String]) -> Vec<String> {
     let old_lines: Vec<&str> = old_text
         .lines()
@@ -1297,25 +1223,7 @@ fn merge_existing_and_sliced_lines(old_text: &str, sliced: &[String]) -> Vec<Str
         combined.push(trimmed.to_owned());
     }
 
-    let mut last_seen_ts = 0u64;
-    let mut indexed: Vec<(u64, usize, String)> = combined
-        .into_iter()
-        .enumerate()
-        .map(|(seq, raw)| {
-            let ts_secs = serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
-                v.get("ts")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .and_then(rfc3339_to_secs)
-            });
-            if let Some(secs) = ts_secs {
-                last_seen_ts = secs;
-            }
-            (ts_secs.unwrap_or(last_seen_ts), seq, raw)
-        })
-        .collect();
-    indexed.sort_by_key(|(ts, seq, _)| (*ts, *seq));
-    indexed.into_iter().map(|(_, _, raw)| raw).collect()
+    combined
 }
 
 /// 确保归档的 `ledger.json` 含顶层 `"wave": "<wave_id>"`(原已一致则保留原串字节)。
@@ -1729,107 +1637,76 @@ fn rebuild_and_write_index(waves_root: &Path, updated_at: &str) -> ArchiveIndex 
     index
 }
 
-/// 裁剪活跃 `.agentdash/events.jsonl`(保留 `ts > window_end_secs` 的事件及尚未闭合的在跑子代理/门)并删除 `events.jsonl.1`。
-#[allow(clippy::too_many_lines)]
-fn prune_live_events(dash_dir: &Path, window_end_secs: u64) {
-    let _ = fs::remove_file(dash_dir.join("events.jsonl.1"));
-    let ev_path = dash_dir.join("events.jsonl");
-    let Ok(raw) = fs::read_to_string(&ev_path) else {
-        return;
-    };
-    let unresolved_gates: HashSet<String> = fs::read_to_string(dash_dir.join("pending_gate.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|s| s.get("gate").and_then(Value::as_str).map(str::to_owned))
-        .collect();
-
-    let mut open_agents: Vec<(String, String)> = Vec::new();
-    let mut open_gates: HashMap<String, String> = HashMap::new();
-    let mut post_window: Vec<String> = Vec::new();
-    let mut last_seen_ts = 0u64;
-
-    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let val = serde_json::from_str::<Value>(line).ok();
-        let ts_secs = val.as_ref().and_then(|v| {
-            v.get("ts")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .and_then(rfc3339_to_secs)
-        });
-        if let Some(secs) = ts_secs {
-            last_seen_ts = secs;
+/// 保留尚未闭合的事件和窗口之后的事件，写入成功后移除轮转文件。
+fn prune_live_events(
+    dash_dir: &Path,
+    merged_lines: &[IndexedEventLine],
+    window_end_secs: u64,
+    infer: bool,
+) {
+    let mut unresolved_gates = HashSet::new();
+    let mut ambiguous_gates = Vec::new();
+    for slot in pending_slots(&dash_dir.join("pending_gate.json")).unwrap_or_default() {
+        let Some(mut key) = pending_key(&slot) else {
+            continue;
+        };
+        if key.scope.host.is_none() {
+            let Ok(host) = infer_running_gate_host(merged_lines, &key) else {
+                ambiguous_gates.push(key);
+                continue;
+            };
+            key.scope.host = host;
         }
-        let eff_ts = ts_secs.unwrap_or(last_seen_ts);
-        if eff_ts > window_end_secs {
-            post_window.push(line.to_owned());
+        unresolved_gates.insert(key);
+    }
+
+    let mut open_agents = Vec::new();
+    let mut open_gates = HashMap::new();
+    let mut kept = HashSet::new();
+    for item in merged_lines {
+        if item.effective_ts > window_end_secs {
+            kept.insert(item.seq);
             continue;
         }
-        if let Some(ref v) = val {
-            match v.get("kind").and_then(Value::as_str) {
-                Some("agent") => match v.get("event").and_then(Value::as_str) {
-                    Some("dispatched") => {
-                        if let Some(who) = v
-                            .get("who")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            if let Some(ex) = open_agents.iter_mut().find(|(w, _)| w == who) {
-                                line.clone_into(&mut ex.1);
-                            } else {
-                                open_agents.push((who.to_owned(), line.to_owned()));
-                            }
-                        }
-                    }
-                    Some("completed") => {
-                        if let Some(who) = v
-                            .get("who")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            open_agents.retain(|(w, _)| w != who);
-                        } else if !open_agents.is_empty() {
-                            open_agents.remove(0);
-                        }
-                    }
-                    _ => {}
-                },
-                Some("gate") => {
-                    if let Some(gate) = v
-                        .get("gate")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if v.get("state").and_then(Value::as_str) == Some("running") {
-                            if unresolved_gates.contains(gate) {
-                                open_gates.insert(gate.to_owned(), line.to_owned());
-                            }
-                        } else {
-                            open_gates.remove(gate);
-                        }
-                    }
+        track_agent_line(&mut open_agents, item, infer);
+        if let Some(event) = item.parsed.as_ref().filter(|event| event.kind == "gate")
+            && let Some(key) = event.gate_key()
+        {
+            match event.state.as_deref() {
+                Some("running")
+                    if unresolved_gates.contains(&key)
+                        || ambiguous_gates
+                            .iter()
+                            .any(|pending| same_gate_and_session(pending, &key)) =>
+                {
+                    open_gates.insert(key, item.seq);
+                }
+                Some("passed" | "failed") => {
+                    open_gates.remove(&key);
                 }
                 _ => {}
             }
         }
     }
-
-    let mut kept: Vec<String> = open_agents.into_iter().map(|(_, l)| l).collect();
-    let mut gate_lines: Vec<(String, String)> = open_gates.into_iter().collect();
-    gate_lines.sort_by(|a, b| a.0.cmp(&b.0));
-    kept.extend(gate_lines.into_iter().map(|(_, l)| l));
-    kept.extend(post_window);
-
-    let new_content = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", kept.join("\n"))
-    };
+    kept.extend(
+        open_agents
+            .into_iter()
+            .filter(|entry| !entry.inferred)
+            .map(|entry| entry.item.seq),
+    );
+    kept.extend(open_gates.into_values());
+    if merged_lines.is_empty() && !dash_dir.join("events.jsonl").exists() {
+        return;
+    }
+    let mut content = String::new();
+    for item in merged_lines.iter().filter(|item| kept.contains(&item.seq)) {
+        content.push_str(&item.raw);
+        content.push('\n');
+    }
     let tmp = dash_dir.join("events.jsonl.tmp");
-    if fs::write(&tmp, new_content).is_ok() && fs::rename(&tmp, &ev_path).is_err() {
-        let _ = fs::remove_file(&ev_path);
-        let _ = fs::rename(&tmp, &ev_path);
+    if write_private(&tmp, &content).is_ok()
+        && fs::rename(&tmp, dash_dir.join("events.jsonl")).is_ok()
+    {
+        let _ = fs::remove_file(dash_dir.join("events.jsonl.1"));
     }
 }

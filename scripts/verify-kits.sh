@@ -199,7 +199,7 @@ if run_installer claude-code "$t"; then ok "corrupt 场景安装器退出 0"; el
 assert_f "损坏 JSON 备份 .bak-agentdash" "$t/.claude/settings.json.bak-agentdash"
 assert_jq "损坏 JSON 重建为合法注册" "$t/.claude/settings.json" '.hooks.PostToolUse | length == 1'
 
-# ---------- codex:四钩子 hooks.json(整体刷新)+ AGENTS.md ----------
+# ---------- codex:四钩子合并入 hooks.json + AGENTS.md ----------
 section "codex kit"
 check_exec_bit codex
 t="$tmp/cx-main"
@@ -217,18 +217,99 @@ if [ "$HAVE_JQ" = yes ]; then
 else
   na "[codex] 已装命令端到端事件落盘(无 jq)"
 fi
+cp "$h" "$tmp/cx-main-hooks.snapshot"
 if run_installer codex "$t"; then ok "二次安装退出 0"; else bad "二次安装退出非 0"; fi
 check_instructions "AGENTS.md(二次)" "$t/AGENTS.md"
-assert "hooks.json 与 kit 模板一致(整体刷新语义)" \
-  "$(cmp -s "$h" "$root/kits/codex/hooks.json" && echo same || echo diff)" "same"
-# 他人注册在场:原样不动 + 备份
+assert "二次安装的 hooks.json 字节一致" \
+  "$(cmp -s "$h" "$tmp/cx-main-hooks.snapshot" && echo same || echo diff)" "same"
 t="$tmp/cx-foreign"; mkdir -p "$t/.codex"
 printf '%s\n' '{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"echo user-codex"}]}]}}' \
   > "$t/.codex/hooks.json"
 if run_installer codex "$t"; then ok "foreign 场景安装器退出 0"; else bad "foreign 场景安装器退出非 0"; fi
-assert "他人 hooks.json 原样未动" \
-  "$(cmp -s "$t/.codex/hooks.json" "$t/.codex/hooks.json.bak-agentdash" && echo same || echo diff)" "same"
-assert_f "他人 hooks.json 备份 .bak-agentdash" "$t/.codex/hooks.json.bak-agentdash"
+assert_jq "已有用户命令保留并合入项目钩子" "$t/.codex/hooks.json" \
+  '.hooks.PostToolUse | length == 2 and .[0].hooks[0].command == "echo user-codex" and .[1].hooks[0].command == "agentdash hook --host codex posttooluse || true"'
+
+t="$tmp/cx-mixed"; mkdir -p "$t/.codex"
+h="$t/.codex/hooks.json"
+cat > "$t/AGENTS.md" <<'EOF'
+Keep this user instruction, including the <!-- agentdash:begin v1 --> example.
+<!-- agentdash:begin v0 -->
+Old managed instructions.
+<!-- agentdash:end -->
+Keep this final user instruction.
+EOF
+printf '.agentdash/\nmy-local-cache/\n' > "$t/.gitignore"
+cat > "$h" <<'EOF'
+{
+  "description": "project hooks",
+  "hooks": {
+    "PostToolUse": [
+      {"matcher": "*", "hooks": [
+        {"type": "command", "command": "agentdash hook --host codex posttooluse"},
+        {"type": "command", "command": "echo user-post", "timeout": 2}
+      ]},
+      {"hooks": [{"type": "command", "command": "agentdash hook --host codex posttooluse || true"}]}
+    ],
+    "SessionStart": [{"matcher": "startup", "hooks": [{"type": "command", "command": "echo user-start"}]}]
+  }
+}
+EOF
+if run_installer codex "$t"; then ok "mixed 场景安装器退出 0"; else bad "mixed 场景安装器退出非 0"; fi
+assert "用户指令及行内标记示例保留" "$(head -n 1 "$t/AGENTS.md")" \
+  'Keep this user instruction, including the <!-- agentdash:begin v1 --> example.'
+assert "标记段之后的用户指令保留" "$(tail -n 1 "$t/AGENTS.md")" "Keep this final user instruction."
+assert "旧指令块更新为唯一 v1 块" "$(grep -cFx '<!-- agentdash:begin v1 -->' "$t/AGENTS.md" || true)" "1"
+assert "已有 .gitignore 用户规则保留" "$(grep -cFx 'my-local-cache/' "$t/.gitignore" || true)" "1"
+assert "旧 .gitignore 目录忽略规则升级" "$(grep -cFx '!/.agentdash/ledger.json' "$t/.gitignore" || true)" "1"
+assert_jq "顶层元数据和 SessionStart 保留" "$h" \
+  '.description == "project hooks" and .hooks.SessionStart[0].hooks[0].command == "echo user-start"'
+assert_jq "混合组保留 matcher、用户命令及 timeout，AgentDash 注册去重" "$h" \
+  '.hooks.PostToolUse | length == 1 and (.[0] | .matcher == "*" and .hooks == [{"type":"command","command":"agentdash hook --host codex posttooluse || true"},{"type":"command","command":"echo user-post","timeout":2}])'
+cp "$h" "$tmp/cx-mixed-hooks.snapshot"
+cp "$t/AGENTS.md" "$tmp/cx-mixed-instructions.snapshot"
+if run_installer codex "$t"; then ok "mixed 二次安装退出 0"; else bad "mixed 二次安装退出非 0"; fi
+assert "混合配置重复安装字节一致" \
+  "$(cmp -s "$h" "$tmp/cx-mixed-hooks.snapshot" && echo same || echo diff)" "same"
+assert "既有指令重复安装字节一致" \
+  "$(cmp -s "$t/AGENTS.md" "$tmp/cx-mixed-instructions.snapshot" && echo same || echo diff)" "same"
+if bash "$root/kits/codex/install.sh" --global-plugin "$t"; then
+  ok "全局插件模式退出 0"
+else
+  bad "全局插件模式退出非 0"
+fi
+assert_jq "全局插件模式保留用户事件并移除默认项目注册" "$h" \
+  '.hooks.PostToolUse[0].hooks == [{"type":"command","command":"echo user-post","timeout":2}] and .hooks.SessionStart[0].hooks[0].command == "echo user-start" and .hooks.Stop == []'
+
+t="$tmp/cx-corrupt"; mkdir -p "$t/.codex"
+h="$t/.codex/hooks.json"
+printf '%s' '{broken' > "$h"
+if bash "$root/kits/codex/install.sh" "$t" > "$tmp/cx-corrupt-report" 2>&1; then
+  bad "损坏 JSON 场景应拒绝安装"
+else
+  ok "损坏 JSON 场景拒绝安装"
+fi
+assert "损坏 JSON 原样保留" "$(cat "$h")" "{broken"
+assert "安装失败时 AGENTS.md 未生成" "$([ -e "$t/AGENTS.md" ] && echo y || echo n)" "n"
+
+t="$tmp/cx-invalid-markers"; mkdir -p "$t"
+for markers in 'begin' 'end' 'duplicate' 'nested'; do
+  case "$markers" in
+    begin) marker_lines='<!-- agentdash:begin v1 -->' ;;
+    end) marker_lines='<!-- agentdash:end -->' ;;
+    duplicate) marker_lines=$'<!-- agentdash:begin v1 -->\n<!-- agentdash:end -->\n<!-- agentdash:begin v1 -->\n<!-- agentdash:end -->' ;;
+    nested) marker_lines=$'<!-- agentdash:begin v1 -->\n<!-- agentdash:begin v1 -->\n<!-- agentdash:end -->\n<!-- agentdash:end -->' ;;
+  esac
+  printf '%s\n' 'Keep the first line.' "$marker_lines" 'Keep the last line.' > "$t/AGENTS.md"
+  cp "$t/AGENTS.md" "$tmp/cx-invalid-markers.snapshot"
+  if bash "$root/kits/codex/install.sh" "$t" > "$tmp/cx-invalid-markers-report" 2>&1; then
+    bad "错误标记段拒绝安装 ($markers)"
+  else
+    ok "错误标记段拒绝安装 ($markers)"
+  fi
+  assert "错误标记段的用户指令原样保留 ($markers)" \
+    "$(cmp -s "$t/AGENTS.md" "$tmp/cx-invalid-markers.snapshot" && echo same || echo diff)" "same"
+done
+assert "指令标记校验失败时 hooks.json 未生成" "$([ -e "$t/.codex/hooks.json" ] && echo y || echo n)" "n"
 
 # ---------- opencode:插件直调 + AGENTS.md(粘行防护)----------
 section "opencode kit"

@@ -59,8 +59,9 @@ cd /tmp/e2e-<宿主> && agentdash render panel && agentdash stats
 - 安装:`./kits/codex/install.sh /tmp/e2e-codex`。
 - **宿主侧动作**:在 Codex 内 trust 该项目,并经 `/hooks` 一次性审查
   (repo 级钩子的安全边界,宿主强制)。
-- 期望:`--host codex` 的 tool/gate 事件;派子代理时 `SubagentStart` →
-  面板"在跑"可见。
+- 期望：`--host codex` 的普通工具事件与独立验证命令的验证门事件。统一终端仅提供输出
+  正文时，状态显示 `unknown`。退出码以实际工具回执为准。
+- 派发两个同类型子智能体，确认面板同时显示两个。只完成其一时，另一个仍显示在跑。
 
 ### 2.3 opencode(`kits/opencode`)
 
@@ -128,7 +129,7 @@ cd <项目>
 agentdash render panel        # 健康区:✓ 通过 / ✗ 真失败(有码) / ? 无证据
 agentdash render graph        # 任务 DAG
 agentdash stats               # 三表:宿主使用率 / gate 通过率(passed/failed/unknown) / 任务周转
-agentdash render digest       # 离场摘要(纯文本);--strict 有失败门退 1(cron 夜间监控)
+agentdash render digest       # 离场摘要；--strict 遇在途、失败、未知的验证门或警告时退出非零
 agentdash watch               # 常驻 TUI:滚轮滚动、面板行点击聚焦、g 换视图 / 过滤 ? 帮助 q 退出
 ```
 
