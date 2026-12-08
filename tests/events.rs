@@ -19,10 +19,14 @@ mod sources;
 
 use std::collections::HashMap;
 
-use events::{AgentEntry, EventModel, GateState, replay_infer};
+use events::{AgentEntry, AgentKey, EventModel, EventScope, GateState, replay_infer};
 
 fn replay_strs(lines: &[&str]) -> EventModel {
     events::replay(lines.iter().map(ToString::to_string))
+}
+
+fn legacy_agent(who: &str) -> AgentKey {
+    AgentKey::new(EventScope::new(None, None), None, Some(who)).unwrap()
 }
 
 #[test]
@@ -76,6 +80,7 @@ fn agent_dispatch_completed_pairing() {
         model.agents,
         vec![
             AgentEntry {
+                key: legacy_agent("implementer-1"),
                 who: "implementer-1".to_string(),
                 task: Some("3".to_string()),
                 first_seen: "2026-09-13T21:00:00+08:00".to_string(),
@@ -84,6 +89,7 @@ fn agent_dispatch_completed_pairing() {
                 completed_at: None,
             },
             AgentEntry {
+                key: legacy_agent("reviewer-1"),
                 who: "reviewer-1".to_string(),
                 task: Some("2".to_string()),
                 first_seen: "2026-09-13T21:05:00+08:00".to_string(),
@@ -109,6 +115,7 @@ fn hook_agent_line_with_only_who_lands_in_active_table() {
     assert_eq!(
         model.agents,
         vec![AgentEntry {
+            key: legacy_agent("implementer-1"),
             who: "implementer-1".to_string(),
             task: None,
             first_seen: "2026-09-13T21:00:00+08:00".to_string(),
@@ -352,7 +359,7 @@ fn agent_host_keeps_first_dispatch() {
     // W7-001:同 who 再派刷新 task 注记,host 保留首见
     let model = replay_strs(&[
         r#"{"kind":"agent","event":"dispatched","who":"a","host":"codex","task":"一","ts":"2026-09-15T10:00:00+08:00"}"#,
-        r#"{"kind":"agent","event":"dispatched","who":"a","host":"claude","task":"二","ts":"2026-09-15T10:01:00+08:00"}"#,
+        r#"{"kind":"agent","event":"dispatched","who":"a","host":" CODEX ","task":"二","ts":"2026-09-15T10:01:00+08:00"}"#,
     ]);
     assert_eq!(model.agents.len(), 1);
     assert_eq!(
@@ -378,6 +385,7 @@ fn anonymous_completed_pairs_oldest_running() {
         model.agents,
         vec![
             AgentEntry {
+                key: legacy_agent("a"),
                 who: "a".to_string(),
                 task: None,
                 first_seen: "T1".to_string(),
@@ -386,6 +394,7 @@ fn anonymous_completed_pairs_oldest_running() {
                 completed_at: Some("T3".to_string()),
             },
             AgentEntry {
+                key: legacy_agent("b"),
                 who: "b".to_string(),
                 task: None,
                 first_seen: "T2".to_string(),
@@ -443,6 +452,7 @@ fn anonymous_completed_without_running_row_keeps_drop_warning() {
     assert_eq!(
         model.agents,
         vec![AgentEntry {
+            key: legacy_agent("a"),
             who: "a".to_string(),
             task: None,
             first_seen: "T2".to_string(),
@@ -480,6 +490,7 @@ fn no_infer_keeps_strict_drop_and_per_line_warnings() {
     assert_eq!(
         model.agents,
         vec![AgentEntry {
+            key: legacy_agent("a"),
             who: "a".to_string(),
             task: None,
             first_seen: "T1".to_string(),
@@ -529,6 +540,7 @@ fn redispatch_after_inferred_reactivates_row() {
     assert_eq!(
         model.agents,
         vec![AgentEntry {
+            key: legacy_agent("a"),
             who: "a".to_string(),
             task: None,
             first_seen: "T1".to_string(),
@@ -602,6 +614,7 @@ fn inferred_completed_at_tracks_ts_absent_and_redispatch_clear() {
     assert_eq!(
         reactivated.agents,
         vec![AgentEntry {
+            key: legacy_agent("a"),
             who: "a".to_string(),
             task: Some("retry".to_string()),
             first_seen: "T1".to_string(),
@@ -640,4 +653,114 @@ fn inferred_summary_warning_switches_zh_and_en() {
         events::inferred_summary_warning(4, Some(" EN-gb ")),
         "4 anonymous completed events paired by inference"
     );
+}
+
+#[test]
+fn gate_retry_requires_matching_host_session_and_command_scope() {
+    let failure = r#"{"kind":"gate","gate":"test","state":"failed","exit":1,"detail":"A failed","host":"codex","session_id":"A","gate_scope":"workspace"}"#;
+    let other_passes = [
+        r#"{"kind":"gate","gate":"test","state":"passed","host":"claude","session_id":"A","gate_scope":"workspace"}"#,
+        r#"{"kind":"gate","gate":"test","state":"passed","host":"codex","session_id":"B","gate_scope":"workspace"}"#,
+        r#"{"kind":"gate","gate":"test","state":"passed","host":"codex","session_id":"A","gate_scope":"target-only"}"#,
+        r#"{"kind":"gate","gate":"test","state":"passed","host":"codex","session_id":"A"}"#,
+        r#"{"kind":"gate","gate":"test","state":"passed"}"#,
+    ];
+    let mut lines = vec![failure];
+    lines.extend(other_passes);
+    assert_eq!(
+        replay_strs(&lines).gates["test"],
+        GateState::Failed {
+            detail: "A failed".into(),
+            unknown: false
+        },
+    );
+    lines.push(r#"{"kind":"gate","gate":"test","state":"running","host":"codex","session_id":"A","gate_scope":"workspace"}"#);
+    assert_eq!(replay_strs(&lines).gates["test"], GateState::Running);
+    lines.push(r#"{"kind":"gate","gate":"test","state":"passed","detail":"retry passed","host":" CODEX ","session_id":"A","gate_scope":"workspace"}"#);
+    assert_eq!(
+        replay_strs(&lines).gates["test"],
+        GateState::Passed {
+            detail: "retry passed".into()
+        },
+    );
+    lines.push(r#"{"kind":"gate","gate":"test","state":"failed","host":"agy","detail":"no exit evidence"}"#);
+    assert_eq!(
+        replay_strs(&lines).gates["test"],
+        GateState::Failed {
+            detail: "no exit evidence".into(),
+            unknown: true
+        },
+    );
+}
+
+#[test]
+fn explicit_agent_ids_isolate_competing_roles_and_legacy_completions() {
+    let model = replay_strs(&[
+        r#"{"kind":"agent","event":"dispatched","who":"reviewer","agent_id":"1","host":"codex","session_id":"A","task":"first"}"#,
+        r#"{"kind":"agent","event":"dispatched","who":"reviewer","agent_id":"2","host":"codex","session_id":"A","task":"second"}"#,
+        r#"{"kind":"agent","event":"dispatched","who":"reviewer","agent_id":"1","host":"codex","session_id":"B","task":"different chat"}"#,
+        r#"{"kind":"agent","event":"dispatched","who":"reviewer","host":"codex","session_id":"A","task":"legacy"}"#,
+        r#"{"kind":"agent","event":"completed","who":"reviewer","agent_id":"unknown","host":"codex","session_id":"A"}"#,
+        r#"{"kind":"agent","event":"completed","who":"reviewer","agent_id":"2","host":"claude","session_id":"A"}"#,
+        r#"{"kind":"agent","event":"completed","agent_id":"1","host":" CODEX ","session_id":"A"}"#,
+    ]);
+    assert_eq!(
+        model
+            .agents
+            .iter()
+            .map(|agent| agent.task.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["second", "different chat", "legacy"],
+    );
+    assert_eq!(model.tail.last().unwrap().name, "reviewer");
+    assert_eq!(model.warnings, Vec::<String>::new());
+}
+
+#[test]
+fn legacy_anonymous_completion_never_consumes_a_scoped_id() {
+    let model = replay_strs(&[
+        r#"{"kind":"agent","event":"dispatched","who":"reviewer","agent_id":"1","host":"codex","session_id":"A"}"#,
+        r#"{"kind":"agent","event":"dispatched","who":"legacy A","host":"codex","session_id":"A"}"#,
+        r#"{"kind":"agent","event":"dispatched","who":"legacy B","host":"codex","session_id":"B"}"#,
+        r#"{"kind":"agent","event":"completed","host":"codex","session_id":"B"}"#,
+    ]);
+    assert_eq!(
+        model
+            .agents
+            .iter()
+            .map(|agent| agent.inferred)
+            .collect::<Vec<_>>(),
+        [false, false, true],
+    );
+}
+
+#[test]
+fn contradictory_gate_exit_evidence_cannot_supply_a_pass() {
+    let model = replay_strs(&[
+        r#"{"kind":"gate","gate":"legacy","state":"passed","ts":"T1"}"#,
+        r#"{"kind":"gate","gate":"test","state":"passed","exit":7,"host":"codex","session_id":"A","ts":"T2"}"#,
+        r#"{"kind":"gate","gate":"fmt","state":"failed","exit":0,"host":"codex","session_id":"A","ts":"T3"}"#,
+        r#"{"kind":"gate","gate":"lint","state":"passed","exit":"0","host":"codex","session_id":"A","ts":"T4"}"#,
+    ]);
+    assert_eq!(
+        model.gates["test"],
+        GateState::Failed {
+            detail: "exit 7".to_owned(),
+            unknown: false,
+        }
+    );
+    for gate in ["fmt", "lint"] {
+        assert!(matches!(
+            model.gates[gate],
+            GateState::Failed { unknown: true, .. }
+        ));
+    }
+    assert_eq!(model.last_gate_passed.as_deref(), Some("T1"));
+    assert_eq!(
+        model.gate_folds[&("test".to_owned(), "codex".to_owned())].failed,
+        1
+    );
+    assert_eq!(model.tail[1].state, "failed");
+    assert_eq!(model.warnings.len(), 3);
+    assert!(model.warnings[0].contains("conflicts with exit 7"));
 }

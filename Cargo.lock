@@ -7,11 +7,13 @@ name = "agentdash"
 version = "0.13.0"
 dependencies = [
  "crossterm",
+ "getrandom 0.4.3",
  "libc",
  "proptest",
  "ratatui",
  "serde",
  "serde_json",
+ "siphasher",
 ]
 
 [[package]]

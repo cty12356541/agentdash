@@ -1,6 +1,7 @@
 //! agentdash: agent progress dashboard CLI(W1-007 起 render/oneline/watch 全量接线)。
 
 mod archive;
+mod codex_kit;
 mod contract;
 // W1-007 接线后 events 仅消费 gates/warnings;agents/tools 与 AgentEntry
 // 待 W2 activity 车道消费,窄域放行(替代原 crate 级 allow)。
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
             // stdin 读(W1-008b;--host 多宿主归属,W7-001)
             hook::run(&args[1..])
         }
+        Some("install-codex-hooks") => codex_kit::run(&args[1..]),
         Some("render") => cmd_render(&args[1..], lang),
         Some("oneline") => cmd_oneline(&args[1..], lang),
         Some("watch") => cmd_watch(&args[1..], lang),

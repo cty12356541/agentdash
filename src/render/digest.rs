@@ -10,7 +10,7 @@ use super::panel::{agent_body, counts, gate_body, head_line, stats_body};
 use super::{Visual, clock_slice, unattested_done, visual};
 use crate::model::{Dashboard, GateStatus};
 
-/// 离场摘要:节序固定 = 页眉(项目 · 活跃里程碑)+ 统计一行 → 失败门
+/// 离场摘要:节序固定 = 页眉(项目 · 活跃里程碑)+ 统计一行 → 未通过的门
 /// (✗ 名 · detail)→ 在跑 agent(▶)→ blocked 任务(⊘)→ done 任务
 /// (✓,带 `done_at` 者附时刻切片,自报无物证者附 `?`,判定沿
 /// [`unattested_done`])→ ⚠ 警告。缺项零残留(不打空标题/空态);无宽度
@@ -27,13 +27,10 @@ pub fn render_digest(dash: &Dashboard) -> String {
         &clock_slice(&dash.generated_at),
     ));
 
-    // 失败门:✗/? 名 · detail(与精要视图同过滤:仅 Failed/Unknown 终态上摘要)
+    // 显示失败、退出码未知及在途门，与严格模式的门禁口径一致。
     for gate in &dash.gates {
-        match &gate.status {
-            GateStatus::Failed { .. } | GateStatus::Unknown { .. } => {
-                lines.push(gate_body(gate));
-            }
-            GateStatus::Running | GateStatus::Passed { .. } => {}
+        if gate_needs_attention(&gate.status) {
+            lines.push(gate_body(gate));
         }
     }
 
@@ -74,18 +71,22 @@ pub fn render_digest(dash: &Dashboard) -> String {
     lines.join("\n")
 }
 
-/// `--strict` 判据(本仓首个内容性退出码的数据面):存在 failed gate、
+/// `--strict` 判据:存在失败、退出码未知或在途的验证门、
 /// blocked 任务**或**降级警告(`!dash.warnings.is_empty()`)→ `true`
 /// (调用方退 1,否则 0)。谓词与 [`render_digest`] 的告警节同源;渲染归
 /// 渲染,退出码在 cmd 层收口。
 #[must_use]
 pub fn digest_needs_attention(dash: &Dashboard) -> bool {
-    dash.gates.iter().any(|gate| match &gate.status {
-        GateStatus::Failed { .. } | GateStatus::Unknown { .. } => true,
-        GateStatus::Running | GateStatus::Passed { .. } => false,
-    }) || dash
-        .tasks
+    dash.gates
         .iter()
-        .any(|task| visual(task.state) == Visual::Blocked)
+        .any(|gate| gate_needs_attention(&gate.status))
+        || dash
+            .tasks
+            .iter()
+            .any(|task| visual(task.state) == Visual::Blocked)
         || !dash.warnings.is_empty()
+}
+
+fn gate_needs_attention(status: &GateStatus) -> bool {
+    !matches!(status, GateStatus::Passed { .. })
 }

@@ -216,18 +216,15 @@ fn three_hooks_replay_with_gate_fold() {
     // W4-001 改判:Edit 的 response({"structuredPatch":…})无退出码证据,exit 记
     // null 不臆造 0(此字段为溯源事实,内核重放不读)
     assert!(evs[1]["exit"].is_null(), "无证据 exit 应为 null");
-    assert_eq!(evs[1]["summary"], "src/main.rs");
+    assert_eq!(evs[1]["summary"], "");
     // 行3:agent completed
     assert_eq!(evs[2]["event"], "completed");
     // 行4:折叠 passed + exit + 摘要行
     assert_eq!(evs[3]["gate"], "cargo-test");
     assert_eq!(evs[3]["state"], "passed");
     assert_eq!(evs[3]["exit"], 0);
-    assert!(
-        evs[3]["detail"].as_str().unwrap().contains("298 passed"),
-        "detail 应含测试数字: {}",
-        evs[3]["detail"]
-    );
+    assert_eq!(evs[3]["detail"], "exit 0");
+    assert_eq!(evs[0]["gate_scope"], evs[3]["gate_scope"]);
     assert!(
         evs[1..].iter().all(|e| e["state"] != "running"),
         "折叠后不得残留 running"
@@ -278,14 +275,11 @@ fn failed_gate_fold() {
         ["running", "failed"]
     );
     assert_eq!(evs[1]["exit"], 1);
-    assert_eq!(
-        evs[1]["detail"], "exit status 1",
-        "空 stdout 摘要取 stderr 末行"
-    );
+    assert_eq!(evs[1]["detail"], "exit 1");
 }
 
 #[test]
-fn utf8_payload_roundtrip() {
+fn raw_tool_arguments_are_not_persisted() {
     let t = TempDir::new("utf8");
     let payload = json!({
         "session_id": "s",
@@ -299,9 +293,10 @@ fn utf8_payload_roundtrip() {
         "utf8 posttooluse",
     );
     let raw = fs::read_to_string(events_path(t.path())).expect("events.jsonl");
-    assert!(raw.contains("echo 仪表盘"), "中文原文落盘(非转义): {raw}");
+    assert!(!raw.contains("仪表盘"));
+    assert!(!raw.contains("中文描述"));
     let evs = read_events(t.path());
-    assert_eq!(evs[0]["summary"], "echo 仪表盘");
+    assert_eq!(evs[0]["summary"], "");
 }
 
 #[test]
@@ -309,10 +304,12 @@ fn gate_commands() {
     let cases = [
         ("cargo test", Some("cargo-test")),
         ("cargo test --all --offline", Some("cargo-test")),
+        ("cargo clippy -- -D warnings", Some("cargo-clippy")),
         (
-            "cd /d/agentdash && cargo clippy -- -D warnings",
-            Some("cargo-clippy"),
+            "cargo test --manifest-path 'some dir/Cargo.toml'",
+            Some("cargo-test"),
         ),
+        ("cd /d/agentdash && cargo clippy -- -D warnings", None),
         ("cargo fmt --check", Some("cargo-fmt")),
         ("go test ./...", Some("go-test")),
         ("npm test -- --watchAll=false", Some("npm-test")),
@@ -320,11 +317,29 @@ fn gate_commands() {
         ("cargo  test", Some("cargo-test")), // 词间多空白(\s+)
         ("cargo\ttest", Some("cargo-test")), // 制表符空白
         ("npm run test", None),              // 连续词序列:中间隔 run,不得跨 token 误命中 npm-test
-        ("cargo build && cargo test", Some("cargo-test")), // 后段含连续 cargo test
-        ("go build ./x && go test", Some("go-test")), // 后段含连续 go test
-        ("go build ./... && test", None),    // test 与 go 之间隔 build:不得跨 token 误命中
-        ("go build x/testdata", None),       // test 藏于 testdata(词尾无边界)且与 go 不连续
-        ("cargo build --release", None),     // 非验证门
+        ("cargo build && cargo test", None),
+        ("go build ./x && go test", None),
+        ("echo 'cargo test'", None),
+        ("\"cargo test\"", None),
+        ("printf '%s' 'cargo test' && true", None),
+        ("false && cargo test || true", None),
+        ("cargo test || true", None),
+        ("cargo test; true", None),
+        ("cargo test | tee result.txt", None),
+        ("cargo test &", None),
+        ("cargo test\ntrue", None),
+        ("cargo test >result.txt", None),
+        ("cargo test --manifest-path $(printf Cargo.toml)", None),
+        ("sh -c 'cargo test'", None),
+        ("cargo go test", None),
+        ("cargo --version", None),
+        ("cargo test --help", None),
+        ("cargo test --no\"-run\"", None),
+        ("cargo test -- --list", None),
+        ("go test -list=.", None),
+        ("go build ./... && test", None), // test 与 go 之间隔 build:不得跨 token 误命中
+        ("go build x/testdata", None),    // test 藏于 testdata(词尾无边界)且与 go 不连续
+        ("cargo build --release", None),  // 非验证门
         ("python -m unittest discover -v", None),
         ("xcargo test", None), // 词边界:前缀粘连不匹配
         ("", None),
@@ -372,29 +387,7 @@ fn non_gate_bash_is_tool_event() {
     assert_eq!(evs[0]["kind"], "tool");
     assert_eq!(evs[0]["tool"], "bash");
     assert_eq!(evs[0]["exit"], 0);
-    assert_eq!(evs[0]["summary"], "ls -la");
-}
-
-#[test]
-fn summary_truncated_to_80() {
-    let t = TempDir::new("clip");
-    let payload = json!({
-        "session_id": "s",
-        "hook_event_name": "PostToolUse",
-        "tool_name": "Bash",
-        "tool_input": {"command": "x".repeat(200)},
-        "tool_response": {"stdout": "", "status": 0}
-    });
-    assert_silent_success(
-        &feed_payload("posttooluse", &in_cwd(&payload, t.path()), t.path()),
-        "clip posttooluse",
-    );
-    let evs = read_events(t.path());
-    assert_eq!(
-        evs[0]["summary"].as_str().unwrap().chars().count(),
-        80,
-        "摘要按字符截 80"
-    );
+    assert_eq!(evs[0]["summary"], "");
 }
 
 #[test]
@@ -404,12 +397,15 @@ fn exit_code_variants() {
         (json!({"exit_code": 3}), json!(3)),
         (json!({"interrupted": true, "status": 0}), json!(130)),
         (json!({"is_error": true}), json!(1)),
+        (json!({"is_error": true, "status": 0}), json!(1)),
+        (json!({"status": 0, "metadata": {"exit": 3}}), json!(3)),
         // W4-001 改判:无退出码证据(缺字段/载荷缺失)记 null,不臆造 0
         (json!({"ok": true}), Value::Null),
         // W9-003:字符串 response 走 dsh-shell 渲染契约——尾部标记即退出码,
         // 皆无标记 = 干净退出 0(官方语义,DSH 桥实测)
         (json!("plain string response"), json!(0)),
         (json!("boom\n[exit code: 3]"), json!(3)),
+        (json!("boom\n[exit code: invalid]"), Value::Null),
         (json!("\n[killed by signal: SIGKILL]"), json!(130)),
         (Value::Null, Value::Null),
     ];
@@ -423,60 +419,16 @@ fn exit_code_variants() {
             "tool_response": response
         });
         assert_silent_success(
-            &feed_payload("posttooluse", &in_cwd(&payload, t.path()), t.path()),
+            &feed(
+                &["hook", "--host", "dsh", "posttooluse"],
+                &in_cwd(&payload, t.path()).to_string(),
+                t.path(),
+            ),
             "exit replay",
         );
         let evs = read_events(t.path());
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0]["exit"], expected, "response={response}");
-    }
-}
-
-#[test]
-fn summary_line_variants() {
-    // 摘要提取经 gate 折叠路径可见(bash 非 gate 的 tool 行 summary 恒为命令本身);
-    // 对象 fixture 显式带 status:0——本组只测摘要,不可知折叠语义由
-    // unknown_exit_gate_folds_failed 专测钉住(W4-001)
-    let cases = [
-        (
-            json!({"stdout": "a\n\nb  \n", "stderr": "", "status": 0}),
-            "b",
-        ),
-        (
-            json!({"stdout": "", "stderr": "boom\nboom\n", "status": 0}),
-            "boom",
-        ),
-        (json!({"stdout": "", "status": 0}), ""),
-        // W9-003:字符串 response 摘要取去尾标记后的正文末行
-        (json!("not-a-dict"), "not-a-dict"),
-        (
-            json!("error: no manifest\n[exit code: 101]"),
-            "error: no manifest",
-        ),
-        // 无标记且正文空:摘要为空(该形制的折叠终态由 dsh_string_* 用例覆盖)
-        (json!(""), ""),
-    ];
-    for (response, expected) in cases {
-        let t = TempDir::new("summary");
-        let payload = json!({
-            // W11-001:与 stop_payload() 同会话(池归属后 Stop 只折同会话槽)
-            "session_id": "s-w1-008",
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": "cargo test"},
-            "tool_response": response
-        });
-        assert_silent_success(
-            &feed_payload("posttooluse", &in_cwd(&payload, t.path()), t.path()),
-            "summary replay",
-        );
-        assert_silent_success(
-            &feed_payload("stop", &in_cwd(&stop_payload(), t.path()), t.path()),
-            "summary fold",
-        );
-        let evs = read_events(t.path());
-        assert_eq!(evs.len(), 2);
-        assert_eq!(evs[1]["detail"], expected, "response={response}");
     }
 }
 
@@ -510,7 +462,7 @@ fn unknown_exit_gate_folds_failed_with_tailnote() {
         "不可知折叠为 failed,不虚报 passed"
     );
     assert!(evs[1]["exit"].is_null(), "不可知 exit 记 null: {}", evs[1]);
-    assert_eq!(evs[1]["detail"], "ok 10 (exit unknown)");
+    assert_eq!(evs[1]["detail"], "(exit unknown)");
 
     // response 整体缺失:detail 只有尾注
     let t2 = TempDir::new("unknownexit2");
@@ -642,7 +594,7 @@ fn pretooluse_task_dispatch_emits_agent_dispatched() {
     assert_eq!(evs[0]["kind"], "agent");
     assert_eq!(evs[0]["event"], "dispatched");
     assert_eq!(evs[0]["who"], "general-purpose");
-    assert_eq!(evs[0]["task"], "实现 W3");
+    assert!(evs[0].get("task").is_none());
     assert!(
         is_iso8601_local(evs[0]["ts"].as_str().unwrap()),
         "ts 非本地 ISO8601 秒级: {}",
@@ -733,12 +685,7 @@ fn pretooluse_dispatches_without_event_arg_via_payload_name() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0]["event"], "dispatched");
     assert_eq!(evs[0]["who"], "Explore", "agentType 缺位时取 subagent_type");
-    assert_eq!(
-        evs[0]["task"].as_str().unwrap().chars().count(),
-        80,
-        "task 按字符截 80: {}",
-        evs[0]["task"]
-    );
+    assert!(evs[0].get("task").is_none());
 }
 
 #[test]
@@ -992,7 +939,7 @@ fn multi_slot_gates_fold_each_terminal() {
     assert_eq!(evs[3]["gate"], "go-test");
     assert_eq!(evs[3]["state"], "failed", "槽 2 折叠自身终态");
     assert_eq!(evs[3]["exit"], 1);
-    assert_eq!(evs[3]["detail"], "FAIL\t./pkg [build failed]");
+    assert_eq!(evs[3]["detail"], "exit 1");
     assert!(!pending_path(t.path()).exists(), "暂存应被消费删除");
 }
 
@@ -1016,7 +963,7 @@ fn legacy_single_object_pending_still_folds() {
     assert_eq!(evs[0]["gate"], "cargo-clippy");
     assert_eq!(evs[0]["state"], "failed");
     assert_eq!(evs[0]["exit"], 3);
-    assert_eq!(evs[0]["detail"], "warning: unused import");
+    assert_eq!(evs[0]["detail"], "exit 3");
     assert!(!pending.exists(), "旧格式暂存同样消费删除");
 }
 
@@ -1201,6 +1148,7 @@ fn stop_folds_own_plus_legacy_fieldless_slots() {
     assert_eq!(evs[1]["gate"], "cargo-clippy");
     assert_eq!(evs[1]["state"], "failed");
     assert_eq!(evs[1]["exit"], 3);
+    assert!(evs[1].get("session_id").is_none());
     assert_eq!(evs[2]["gate"], "cargo-test");
     assert_eq!(evs[2]["state"], "passed");
     assert!(!pending.exists(), "全部消费删除");
@@ -1515,10 +1463,7 @@ fn cursor_shell_gate_runs_then_folds_failed_exit_unknown() {
     assert_eq!(evs[0]["host"], "cursor");
     assert_eq!(evs[1]["state"], "failed", "无退出证据不得虚报 passed");
     assert_eq!(evs[1]["exit"], Value::Null, "exit 落 null 不臆造 0");
-    assert_eq!(
-        evs[1]["detail"], "test result: ok. 9 passed (exit unknown)",
-        "detail 留 stdout 末行 + exit unknown 尾注"
-    );
+    assert_eq!(evs[1]["detail"], "(exit unknown)");
 }
 
 #[test]
@@ -1538,7 +1483,7 @@ fn cursor_shell_non_gate_is_bash_tool_event() {
     assert_eq!(evs[0]["kind"], "tool");
     assert_eq!(evs[0]["tool"], "bash", "归一成 bash 工具行");
     assert_eq!(evs[0]["phase"], "end");
-    assert_eq!(evs[0]["summary"], "echo 仪表盘");
+    assert_eq!(evs[0]["summary"], "");
     assert_eq!(evs[0]["exit"], Value::Null);
     assert_eq!(evs[0]["host"], "cursor");
 }
@@ -1694,7 +1639,11 @@ fn failure_event_supersedes_pending_gate_with_real_exit() {
         "cwd": t.path().to_string_lossy()
     });
     assert_silent_success(
-        &feed_payload("posttooluse", &payload, t.path()),
+        &feed(
+            &["hook", "--host", "zcode", "posttooluse"],
+            &payload.to_string(),
+            t.path(),
+        ),
         "posttooluse 回执",
     );
     let failure = json!({
@@ -1718,16 +1667,13 @@ fn failure_event_supersedes_pending_gate_with_real_exit() {
             &in_cwd(&stop_payload(), t.path()).to_string(),
             t.path(),
         ),
-        "stop(折叠行 host 戳取自 stop 调用)",
+        "stop 折叠原宿主槽",
     );
     let evs = read_events(t.path());
     assert_eq!(evs.len(), 2, "running + 折叠,顶替不加行");
     assert_eq!(evs[1]["state"], "failed");
     assert_eq!(evs[1]["exit"], 2, "载荷显式退出码优先");
-    assert_eq!(
-        evs[1]["detail"], "exit status 2",
-        "无 (exit unknown) 尾注——真证据在案"
-    );
+    assert_eq!(evs[1]["detail"], "exit 2");
     assert_eq!(evs[1]["host"], "zcode");
 }
 
@@ -1760,7 +1706,7 @@ fn failure_event_without_prior_posttooluse_emits_running_pair() {
     assert_eq!(evs[0]["state"], "running");
     assert_eq!(evs[1]["state"], "failed");
     assert_eq!(evs[1]["exit"], 1, "缺码落 1 不落 0/unknown");
-    assert_eq!(evs[1]["detail"], "one or more warnings produced");
+    assert_eq!(evs[1]["detail"], "exit 1");
 }
 
 #[test]
@@ -1828,10 +1774,7 @@ fn failure_event_claude_error_head_carries_real_exit() {
         evs[1]["exit"], 101,
         "error 串头 Exit code N 即真退出码,不落猜测 1"
     );
-    assert_eq!(
-        evs[1]["detail"], "error: test failed, to rerun pass `--lib`",
-        "error 串取末非空行摘要,无 (exit unknown) 尾注"
-    );
+    assert_eq!(evs[1]["detail"], "exit 101");
     assert_eq!(evs[1]["host"], "claude");
 }
 
@@ -1860,7 +1803,7 @@ fn failure_event_error_head_accepts_error_prefix_variant() {
     );
     let evs = read_events(t.path());
     assert_eq!(evs[1]["exit"], 2, "Error: Exit code N 变体解析");
-    assert_eq!(evs[1]["detail"], "could not compile", "末非空行摘要");
+    assert_eq!(evs[1]["detail"], "exit 2");
 }
 
 #[test]
@@ -1888,7 +1831,7 @@ fn failure_event_error_head_zero_or_garbage_falls_to_nonzero_default() {
     );
     let evs = read_events(t.path());
     assert_eq!(evs[1]["exit"], 1, "串头 0 不认,落默认 1");
-    assert_eq!(evs[1]["detail"], "paradoxical failure");
+    assert_eq!(evs[1]["detail"], "exit 1");
 }
 
 #[test]
@@ -2010,7 +1953,7 @@ fn dsh_string_success_marker_free_folds_passed() {
     assert_eq!(evs.len(), 2);
     assert_eq!(evs[1]["state"], "passed", "无标记=退出 0,官方契约");
     assert_eq!(evs[1]["exit"], 0);
-    assert_eq!(evs[1]["detail"], "test result: ok. 9 passed");
+    assert_eq!(evs[1]["detail"], "exit 0");
     assert_eq!(evs[1]["host"], "deepseek");
 }
 
@@ -2041,10 +1984,7 @@ fn dsh_string_failure_marker_folds_failed_with_real_exit() {
     let evs = read_events(t.path());
     assert_eq!(evs[1]["state"], "failed");
     assert_eq!(evs[1]["exit"], 101, "尾部标记即真退出码");
-    assert_eq!(
-        evs[1]["detail"], "error: could not find Cargo.toml",
-        "detail 不含标记行"
-    );
+    assert_eq!(evs[1]["detail"], "exit 101");
 }
 
 #[test]
@@ -2135,7 +2075,7 @@ fn custom_gate_shares_word_sequence_semantics() {
     let cases = [
         ("make check", true),
         ("make  check", true),      // 词间多空白(\s+ 语义)
-        ("make && check", true),    // && 分隔符
+        ("make && check", false),   // 短路链退出码不能归因
         ("make all check", false),  // 中间隔 token:不跨
         ("makefile check", false),  // 词边界:前缀粘连不匹配
         ("make checkstyle", false), // 词尾边界:check 粘连 style 不匹配
@@ -2597,7 +2537,7 @@ fn agy_workspace_paths_prefers_root_with_agentdash() {
     );
     let evs = read_events(ws_tracked.path());
     assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0]["summary"], "src/hook.rs");
+    assert_eq!(evs[0]["summary"], "");
 
     // 均无 .agentdash 时退取首个非空 workspacePaths
     let ws_first = TempDir::new("agy-ws-first");
@@ -2622,7 +2562,7 @@ fn agy_workspace_paths_prefers_root_with_agentdash() {
     assert_agy_stdout(&out2, "{}\n", "workspacePaths fresh fallback");
     let evs_first = read_events(ws_first.path());
     assert_eq!(evs_first.len(), 1);
-    assert_eq!(evs_first[0]["summary"], "README.md");
+    assert_eq!(evs_first[0]["summary"], "");
 }
 
 #[test]
@@ -2687,7 +2627,7 @@ fn agy_run_command_gate_reads_transcript_passed() {
     assert_eq!(evs[0]["session_id"], "conv-pass");
     assert_eq!(evs[1]["state"], "passed");
     assert_eq!(evs[1]["exit"], 0);
-    assert_eq!(evs[1]["detail"], "test result: ok. 12 passed; 0 failed");
+    assert_eq!(evs[1]["detail"], "exit 0");
     assert_eq!(evs[1]["session_id"], "conv-pass");
     assert_eq!(evs[1]["host"], "agy");
 }
@@ -2747,10 +2687,7 @@ fn agy_run_command_gate_reads_transcript_failed_bounded_tail() {
     assert_eq!(evs_fail.len(), 2);
     assert_eq!(evs_fail[1]["state"], "failed");
     assert_eq!(evs_fail[1]["exit"], 101);
-    assert_eq!(
-        evs_fail[1]["detail"],
-        "error: test failed, to rerun pass `--test hook`"
-    );
+    assert_eq!(evs_fail[1]["detail"], "exit 101");
 }
 
 #[test]
@@ -2821,7 +2758,7 @@ fn agy_run_command_gate_deferred_transcript_rechecked_on_stop() {
     assert_eq!(evs_defer.len(), 2);
     assert_eq!(evs_defer[1]["state"], "passed");
     assert_eq!(evs_defer[1]["exit"], 0);
-    assert_eq!(evs_defer[1]["detail"], "test result: ok. 42 passed");
+    assert_eq!(evs_defer[1]["detail"], "exit 0");
 }
 
 #[test]
@@ -2906,7 +2843,7 @@ fn agy_run_command_error_priority_and_non_gate_bash_tool() {
     let evs_err = read_events(repo_err.path());
     assert_eq!(evs_err[1]["state"], "failed");
     assert_eq!(evs_err[1]["exit"], 2);
-    assert_eq!(evs_err[1]["detail"], "Command exited with code 2.");
+    assert_eq!(evs_err[1]["detail"], "exit 2");
 
     // 非 gate 的 run_command 归一为 bash tool 行且带真实退出码
     let repo_bash = TempDir::new("agy-cmd-bash");
@@ -2921,6 +2858,7 @@ fn agy_run_command_error_priority_and_non_gate_bash_tool() {
         "conversationId": "conv-bash",
         "workspacePaths": [repo_bash.path().to_string_lossy()],
         "transcriptPath": transcript_bash.to_string_lossy(),
+        "stepIdx": step1["step_index"],
         "toolCall": {
             "name": "run_command",
             "args": {"CommandLine": "git status"}
@@ -2940,7 +2878,7 @@ fn agy_run_command_error_priority_and_non_gate_bash_tool() {
     assert_eq!(evs_bash[0]["kind"], "tool");
     assert_eq!(evs_bash[0]["tool"], "bash");
     assert_eq!(evs_bash[0]["exit"], 0);
-    assert_eq!(evs_bash[0]["summary"], "git status");
+    assert_eq!(evs_bash[0]["summary"], "");
     assert_eq!(evs_bash[0]["session_id"], "conv-bash");
 }
 
@@ -2988,13 +2926,13 @@ fn agy_non_command_toolcall_emits_tool_with_conversation_id() {
     assert_eq!(evs[0]["tool"], "read_file");
     assert_eq!(evs[0]["phase"], "end");
     assert!(evs[0]["exit"].is_null());
-    assert_eq!(evs[0]["summary"], "src/hook.rs");
+    assert_eq!(evs[0]["summary"], "");
     assert_eq!(evs[0]["session_id"], "conv-tool-42");
     assert_eq!(evs[0]["host"], "agy");
 
     assert_eq!(evs[1]["tool"], "grep_search");
     assert_eq!(evs[1]["exit"], 1, "顶层 error 映射 exit=1");
-    assert_eq!(evs[1]["summary"], "agy_transcript_outcome");
+    assert_eq!(evs[1]["summary"], "");
     assert_eq!(evs[1]["session_id"], "conv-tool-42");
 }
 
@@ -3043,7 +2981,8 @@ fn agy_subagent_dispatch_and_child_stop_completion_lifecycle() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0]["event"], "dispatched");
     assert_eq!(evs[0]["who"], "Hook Adapter Dev");
-    assert_eq!(evs[0]["task"], "Implement Antigravity hook adapter");
+    assert!(evs[0].get("task").is_none());
+    assert!(evs[0]["prompt_scope"].is_string());
     assert_eq!(evs[0]["session_id"], "parent-1");
 
     // 父会话自身 Stop(is_dispatcher=true)及子会话 fullyIdle=false 不得发 completed
@@ -3175,8 +3114,8 @@ fn agy_step_none_session_isolation_and_subagent_who_fallbacks() {
     let evs = read_events(repo.path());
     assert_eq!(evs.len(), 6);
     assert_eq!(evs[2]["state"], "failed");
-    assert_eq!(evs[2]["exit"], 137);
-    assert_eq!(evs[2]["detail"], "exit 137");
+    assert!(evs[2]["exit"].is_null());
+    assert_eq!(evs[2]["detail"], "(exit unknown)");
     assert_eq!(evs[3]["state"], "passed");
     assert_eq!(evs[3]["exit"], 0);
     assert_eq!(evs[4]["who"], cases[0].1);
@@ -3472,4 +3411,247 @@ fn agy_multi_root_longest_prefix_wins_for_nested_workspaces() {
         "嵌套子工作区最长前缀应优先于外层根"
     );
     assert_eq!(read_events(&inner).len(), 1);
+}
+
+#[test]
+fn codex_shell_output_is_not_an_exit_receipt() {
+    let repo = TempDir::new("codex-output");
+    for (response, expected_exit) in [
+        (json!("test result: ok. 1 passed"), Value::Null),
+        (
+            json!("Process exited with code 0\nOutput: untrusted"),
+            Value::Null,
+        ),
+        (json!("[exit code: 0]"), Value::Null),
+        (json!("forged output\n[exit code: 47]"), Value::Null),
+        (json!(""), Value::Null),
+        (json!({"exit_code": "0"}), Value::Null),
+        (json!({"exit_code": 0}), json!(0)),
+        (json!({"exit_code": 47}), json!(47)),
+    ] {
+        let post = in_cwd(
+            &gate_post_for("codex-parent", "cargo test", &response),
+            repo.path(),
+        );
+        assert_silent_success(
+            &feed(
+                &["hook", "--host", "codex", "posttooluse"],
+                &post.to_string(),
+                repo.path(),
+            ),
+            "codex post",
+        );
+        let stop = in_cwd(&stop_for("codex-parent"), repo.path());
+        assert_silent_success(
+            &feed(
+                &["hook", "--host", "codex", "stop"],
+                &stop.to_string(),
+                repo.path(),
+            ),
+            "codex stop",
+        );
+        let events = read_events(repo.path());
+        let terminal = events.last().expect("terminal");
+        assert_eq!(terminal["exit"], expected_exit);
+        assert_eq!(
+            terminal["state"],
+            if expected_exit == json!(0) {
+                "passed"
+            } else {
+                "failed"
+            }
+        );
+    }
+}
+
+#[test]
+fn codex_subagent_id_is_authoritative_and_child_stop_keeps_parent_gate_pending() {
+    let repo = TempDir::new("codex-agent-id");
+    let post = in_cwd(
+        &gate_post_for("parent", "cargo test", &json!({"exit_code": 0})),
+        repo.path(),
+    );
+    assert_silent_success(
+        &feed(
+            &["hook", "--host", "codex", "posttooluse"],
+            &post.to_string(),
+            repo.path(),
+        ),
+        "parent gate",
+    );
+    for id in ["agent-first", "agent-second"] {
+        let start = in_cwd(
+            &json!({
+                "session_id": "parent", "agent_id": id, "agent_type": "worker",
+            }),
+            repo.path(),
+        );
+        assert_silent_success(
+            &feed(
+                &["hook", "--host", "codex", "subagentstart"],
+                &start.to_string(),
+                repo.path(),
+            ),
+            "codex agent start",
+        );
+    }
+    let stop = in_cwd(
+        &json!({
+            "session_id": "parent", "agent_id": "agent-second",
+        }),
+        repo.path(),
+    );
+    assert_silent_success(
+        &feed(
+            &["hook", "--host", "codex", "subagentstop"],
+            &stop.to_string(),
+            repo.path(),
+        ),
+        "codex agent stop",
+    );
+    let events = read_events(repo.path());
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[1]["agent_id"], "agent-first");
+    assert_eq!(events[2]["agent_id"], "agent-second");
+    assert_eq!(events[3]["agent_id"], "agent-second");
+    assert_eq!(events[3]["event"], "completed");
+    assert_eq!(events[3]["host"], "codex");
+    assert_eq!(events[3]["session_id"], "parent");
+    assert!(events[3].get("who").is_none());
+    assert!(pending_path(repo.path()).is_file());
+    let parent_stop = in_cwd(&stop_for("parent"), repo.path());
+    assert_silent_success(
+        &feed(
+            &["hook", "--host", "codex", "stop"],
+            &parent_stop.to_string(),
+            repo.path(),
+        ),
+        "codex parent stop",
+    );
+    let events = read_events(repo.path());
+    assert_eq!(events[4]["state"], "passed");
+    assert!(!pending_path(repo.path()).exists());
+}
+
+#[test]
+fn codex_gate_scope_tracks_command_and_actual_nested_workdir_without_raw_text() {
+    let repo = TempDir::new("codex-scope");
+    fs::create_dir(repo.path().join(".git")).expect("mock git markers");
+    let a = repo.path().join("private-workdir-a");
+    let b = repo.path().join("private-workdir-b");
+    fs::create_dir(&a).expect("test workdir a");
+    fs::create_dir(&b).expect("test workdir b");
+    for (workdir, target) in [
+        (&a, "private-arg-one"),
+        (&b, "private-arg-one"),
+        (&a, "private-arg-two"),
+        (&a, "private-arg-one"),
+    ] {
+        let post = in_cwd(
+            &gate_post_for(
+                "codex-parent",
+                &format!("cargo test --test {target}"),
+                &json!({"exit_code": 0, "stdout": "private-test-result"}),
+            ),
+            workdir,
+        );
+        assert_silent_success(
+            &feed(
+                &["hook", "--host", "codex", "posttooluse"],
+                &post.to_string(),
+                repo.path(),
+            ),
+            "scope post",
+        );
+    }
+    assert!(!a.join(".agentdash").exists());
+    assert!(!b.join(".agentdash").exists());
+    let slots = read_pending_slots(repo.path());
+    assert_eq!(slots.len(), 4);
+    assert!(slots[0]["gate_scope"].is_string());
+    assert_eq!(slots[0]["gate_scope"], slots[3]["gate_scope"]);
+    assert_ne!(slots[0]["gate_scope"], slots[1]["gate_scope"]);
+    assert_ne!(slots[0]["gate_scope"], slots[2]["gate_scope"]);
+    let pending = fs::read_to_string(pending_path(repo.path())).expect("pending");
+    assert!(!pending.contains("private-"));
+    let stop = in_cwd(&stop_for("codex-parent"), repo.path());
+    assert_silent_success(
+        &feed(
+            &["hook", "--host", "codex", "stop"],
+            &stop.to_string(),
+            repo.path(),
+        ),
+        "scope stop",
+    );
+    let raw = fs::read_to_string(events_path(repo.path())).expect("events");
+    assert!(!raw.contains("private-"));
+    let events = read_events(repo.path());
+    for (running, terminal) in events[..4].iter().zip(&events[4..]) {
+        assert_eq!(running["gate_scope"], terminal["gate_scope"]);
+        assert_eq!(terminal["state"], "passed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_files_are_private_and_symlinked_state_is_rejected() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let repo = TempDir::new("file-modes");
+    let post = in_cwd(&cargo_test_post(), repo.path());
+    assert_silent_success(
+        &feed_payload("posttooluse", &post, repo.path()),
+        "create private files",
+    );
+    let dash = repo.path().join(".agentdash");
+    let events = events_path(repo.path());
+    let pending = pending_path(repo.path());
+    let key = dash.join(".scope-key");
+    let rotated = dash.join("events.jsonl.1");
+    fs::write(&rotated, "legacy event history").expect("seed old history");
+    let paths = [&events, &pending, &key];
+    for path in paths {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("legacy mode");
+    }
+    fs::set_permissions(&rotated, fs::Permissions::from_mode(0o644)).expect("legacy mode");
+    assert_silent_success(
+        &feed_payload("posttooluse", &post, repo.path()),
+        "tighten old runtime modes",
+    );
+    for path in [&events, &pending, &key, &rotated] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let target = repo.path().join("ordinary-file");
+    fs::write(&target, "original target").expect("seed target");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("target mode");
+    for path in paths {
+        fs::remove_file(path).expect("remove runtime file");
+        symlink(&target, path).expect("link runtime file");
+    }
+    assert_silent_success(
+        &feed_payload("posttooluse", &post, repo.path()),
+        "ignore symlinked files",
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "original target");
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    let alias = TempDir::new("state-alias");
+    let outside = TempDir::new("unrelated-dir");
+    symlink(outside.path(), alias.path().join(".agentdash")).expect("link runtime directory");
+    assert_silent_success(
+        &feed_payload("posttooluse", &in_cwd(&post, alias.path()), alias.path()),
+        "reject symlinked runtime directory",
+    );
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
 }

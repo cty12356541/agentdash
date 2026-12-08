@@ -180,7 +180,7 @@ fn event_slicing_merges_rotated_gen_preserves_same_second_order_and_post_done_ga
         format!(
             "{seam_line}\n{}\n{}\n",
             r#"{"kind":"agent","event":"completed","who":"lane-a","host":"claude","ts":"2026-10-28T11:56:00+08:00"}"#,
-            r#"{"kind":"gate","gate":"cargo-clippy","state":"running","host":"claude","ts":"2026-10-28T12:00:05+08:00"}"#,
+            r#"{"kind":"gate","gate":"cargo-clippy","state":"running","host":"claude","session_id":"s1","gate_scope":"cargo-clippy:workspace","ts":"2026-10-28T12:00:05+08:00"}"#,
         ),
     )
     .expect("write live events");
@@ -188,7 +188,7 @@ fn event_slicing_merges_rotated_gen_preserves_same_second_order_and_post_done_ga
     // 本回合尚未触发 Stop 的已决暂存槽(exit=0):archive 应先冲刷折叠为 passed
     fs::write(
         dash.join("pending_gate.json"),
-        r#"[{"gate":"cargo-clippy","exit":0,"detail":"0 warnings","session":"s1"}]"#,
+        r#"[{"gate":"cargo-clippy","exit":0,"detail":"private output","session":"s1","gate_scope":"cargo-clippy:workspace"}]"#,
     )
     .expect("write pending gate");
 
@@ -205,8 +205,7 @@ fn event_slicing_merges_rotated_gen_preserves_same_second_order_and_post_done_ga
     .expect("strict archive should pass");
 
     assert_eq!(receipt.wave, "W14");
-    assert_eq!(receipt.tasks_done, 1);
-    assert_eq!(receipt.tasks_total, 1);
+    assert_eq!((receipt.tasks_done, receipt.tasks_total), (1, 1));
     assert!(
         !dash.join("pending_gate.json").exists(),
         "已决暂存槽应被冲刷消费"
@@ -237,6 +236,16 @@ fn event_slicing_merges_rotated_gen_preserves_same_second_order_and_post_done_ga
         1,
         ".1 与当前文件接缝处的完全相同行应去重为 1 条:\n{sliced}"
     );
+
+    let flushed = sliced
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["state"] == "passed")
+        .expect("flushed gate");
+    assert_eq!(flushed["host"], "claude");
+    assert_eq!(flushed["session_id"], "s1");
+    assert_eq!(flushed["gate_scope"], "cargo-clippy:workspace");
+    assert_eq!(flushed["detail"], "exit 0");
 
     let digest = fs::read_to_string(wave_dir.join("digest.txt")).expect("read digest");
     assert!(
@@ -549,4 +558,170 @@ fn review_regressions_same_second_events_host_flush_and_out_of_order_reseal() {
     )
     .expect("W1 force reseal after W2 exists");
     assert_eq!(r1_reseal.events_count, 4);
+}
+
+#[test]
+fn strict_archive_preserves_rotated_failures_and_prune_keeps_the_other_agent() {
+    let repo = TempRepo::new("rotation-scopes");
+    let dir = repo.dash();
+    fs::write(
+        dir.join("ledger.json"),
+        r#"{
+          "$schema": "agentdash.tasklog.v1",
+          "wave": "W1",
+          "title": "Replay tests",
+          "tasks": {
+            "W1-01": {
+              "label": "task",
+              "state": "done",
+              "started_at": "2026-10-28T11:50:00Z",
+              "done_at": "2026-10-28T11:51:00Z"
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let first = r#"{"kind":"agent","event":"dispatched","who":"reviewer","host":"codex","session_id":"A","agent_id":"first","ts":"2026-10-28T11:40:00Z"}"#;
+    let second = r#"{"kind":"agent","event":"dispatched","who":"reviewer","host":"codex","session_id":"A","agent_id":"second","ts":"2026-10-28T11:41:00Z"}"#;
+    let failure = r#"{"kind":"gate","gate":"cargo-test","state":"failed","exit":1,"detail":"exit 1","host":"codex","session_id":"A","gate_scope":"workspace","ts":"2026-10-28T11:52:00Z"}"#;
+    let pass = r#"{"kind":"gate","gate":"cargo-test","state":"passed","exit":0,"host":"codex","session_id":"B","gate_scope":"workspace","ts":"2026-10-28T11:53:00Z"}"#;
+    let unrelated_completion = r#"{"kind":"agent","event":"completed","who":"reviewer","host":"codex","session_id":"B","agent_id":"second","ts":"2026-10-28T11:54:00Z"}"#;
+    let completion = r#"{"kind":"agent","event":"completed","host":"codex","session_id":"A","agent_id":"first","ts":"2026-10-28T11:55:00Z"}"#;
+    fs::write(
+        dir.join("events.jsonl.1"),
+        format!("{first}\n{second}\n{failure}\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("events.jsonl"),
+        format!("{pass}\n{unrelated_completion}\n{completion}\n"),
+    )
+    .unwrap();
+
+    let mut options = ArchiveOptions {
+        wave_override: None,
+        strict: StrictPolicy::Enforce,
+        write_policy: WritePolicy::CreateNew,
+        retention: EventRetention::Prune,
+        infer: true,
+    };
+    let Err(WaveError::StrictFailed(reasons)) = archive_wave(repo.path(), &options) else {
+        panic!("strict seal must reject the unresolved failure");
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("cargo-test` failed (exit 1)"))
+    );
+
+    options.strict = StrictPolicy::Permissive;
+    let receipt = archive_wave(repo.path(), &options).unwrap();
+    let snapshot = receipt.wave_dir.join("events.jsonl");
+    let contents = fs::read_to_string(&snapshot).unwrap();
+    assert!(contents.contains(first));
+    assert!(!contents.contains(second));
+    assert!(contents.contains(failure));
+    let live = dir.join("events.jsonl");
+    assert_eq!(fs::read_to_string(&live).unwrap(), format!("{second}\n"));
+    assert!(!dir.join("events.jsonl.1").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for path in [snapshot, live] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+}
+
+#[test]
+fn archive_keeps_unreadable_generation_warning_with_valid_events() {
+    let repo = TempRepo::new("unreadable-rotation");
+    let dir = repo.dash();
+    fs::write(
+        dir.join("ledger.json"),
+        r#"{"$schema":"agentdash.tasklog.v1","wave":"W1","title":"Replay tests","tasks":{"A":{"label":"task","state":"done"}}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("events.jsonl.1"), [0xff]).unwrap();
+    fs::write(
+        dir.join("events.jsonl"),
+        r#"{"kind":"gate","gate":"cargo-test","state":"passed","exit":0,"ts":"2026-10-28T11:55:00Z"}"#,
+    )
+    .unwrap();
+
+    let mut options = ArchiveOptions {
+        wave_override: None,
+        strict: StrictPolicy::Enforce,
+        write_policy: WritePolicy::CreateNew,
+        retention: EventRetention::Prune,
+        infer: true,
+    };
+    let Err(WaveError::StrictFailed(reasons)) = archive_wave(repo.path(), &options) else {
+        panic!("strict seal must reject unreadable event data");
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("events.jsonl.1 unreadable"))
+    );
+
+    options.strict = StrictPolicy::Permissive;
+    let receipt = archive_wave(repo.path(), &options).unwrap();
+    assert!(dir.join("events.jsonl.1").is_file());
+    let dashboard = model::merge_wave_opts(repo.path(), &receipt.wave_dir, true);
+    assert!(
+        dashboard
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("events.jsonl.1 unreadable"))
+    );
+    assert!(render::digest_needs_attention(&dashboard));
+}
+
+#[test]
+fn archive_leaves_ambiguous_legacy_pending_gate_unresolved_through_prune() {
+    let repo = TempRepo::new("legacy-owner");
+    let dir = repo.dash();
+    fs::write(
+        dir.join("ledger.json"),
+        r#"{"$schema":"agentdash.tasklog.v1","wave":"W1","title":"Replay tests","tasks":{"A":{"label":"task","state":"done"}}}"#,
+    )
+    .unwrap();
+    let first = r#"{"kind":"gate","gate":"cargo-test","state":"running","host":"codex","session_id":"A","ts":"2026-10-28T11:52:00Z"}"#;
+    let second = r#"{"kind":"gate","gate":"cargo-test","state":"running","host":"claude","session_id":"A","ts":"2026-10-28T11:53:00Z"}"#;
+    fs::write(dir.join("events.jsonl.1"), format!("{first}\n")).unwrap();
+    fs::write(dir.join("events.jsonl"), format!("{second}\n")).unwrap();
+    let pending = r#"[{"gate":"cargo-test","session":"A","exit":0}]"#;
+    fs::write(dir.join("pending_gate.json"), pending).unwrap();
+
+    let mut options = ArchiveOptions {
+        wave_override: None,
+        strict: StrictPolicy::Enforce,
+        write_policy: WritePolicy::CreateNew,
+        retention: EventRetention::Prune,
+        infer: true,
+    };
+    let Err(WaveError::StrictFailed(reasons)) = archive_wave(repo.path(), &options) else {
+        panic!("strict seal must reject an ambiguous pending gate");
+    };
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("1 in-flight pending gate"))
+    );
+    options.strict = StrictPolicy::Permissive;
+    archive_wave(repo.path(), &options).unwrap();
+    let pending_after = fs::read_to_string(dir.join("pending_gate.json")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&pending_after).unwrap(),
+        serde_json::from_str::<serde_json::Value>(pending).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("events.jsonl")).unwrap(),
+        format!("{first}\n{second}\n")
+    );
 }

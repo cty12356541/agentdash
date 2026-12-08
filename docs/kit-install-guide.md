@@ -68,9 +68,13 @@ cd <agentdash 仓库根>
 ./kits/codex/install.sh /path/to/项目
 ```
 
-产物:`.codex/hooks.json`(四钩子,`--host codex`)、`AGENTS.md`。
-宿主动作:在 Codex 内 **trust 该项目**,并经 `/hooks` 一次性审查(宿主
-安全边界)。已有他人 `hooks.json` 时安装器不吞文件,备份后打印手工合并指引。
+产物包括 `.codex/hooks.json`（四个 `--host codex` 钩子）、`AGENTS.md` 指令标记段和
+`.gitignore` 白名单。安装器保留已有用户钩子、匹配条件和元数据。配置损坏或不可写时，
+安装失败并保留原文件。
+
+如果全局 AgentDash 插件已负责记录 Codex 事件，使用
+`./kits/codex/install.sh --global-plugin /path/to/项目` 清理默认项目级 AgentDash 钩子。
+项目级钩子需要在 Codex 内信任项目。全局插件和项目级钩子均通过 `/hooks` 检查并审查信任。
 
 ### 2.3 opencode
 
@@ -206,7 +210,7 @@ agentdash render panel     # 或 watch / stats / render digest
 | 宿主 | 卸载动作 |
 |---|---|
 | claude-code | 删 `.claude/settings.json` 中自家五段(或整个 hooks 键,若无人共用)、删 `.claude/skills/agentdash/`、删 `CLAUDE.md` 标记段 |
-| codex | 删 `.codex/hooks.json`(装前有他人内容则恢复 `.bak-agentdash`) |
+| codex | 从 `.codex/hooks.json` 移除 AgentDash 处理器，保留同文件中的其他钩子 |
 | opencode | 删 `.opencode/plugins/agentdash.js` |
 | zcode | 删 `.zcode/config.json`(或仅删 hooks 键;删除后 `enabled` 一并消失) |
 | cursor | 删 `.cursor/hooks.json` |

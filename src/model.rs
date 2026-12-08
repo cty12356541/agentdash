@@ -201,7 +201,7 @@ pub struct Dashboard {
     /// 到达序,最近 10 条,agent+gate 生效行)。
     pub event_tail: Vec<EventTailView>,
     /// 详情面板事件尾(W5-001 起 `events.jsonl` 文件在场与否的事实字段):
-    /// `true` = events.jsonl 存在(哪怕空文件)。
+    /// `true` = 当前或轮转事件文件存在(哪怕空文件)。
     pub events_present: bool,
     /// 对账锚(W5-001):事件层最近 passed gate 的 ts 原串;无事件/从未有
     /// passed → [`None`]。物证交叉核对的数据源(全窗有效,非 tail 视窗)。
@@ -340,19 +340,11 @@ fn build(repo: &Path, git: GitFacts, infer: bool) -> Dashboard {
 
     // 事件层:永远照常合并(契约缺失或损坏都不影响);投影细节收口
     // [`event_views`](agents/gates 字典序,尾到达序,W4-002)
-    let mut event_span_secs = None;
-    let events_path = repo.join(".agentdash").join("events.jsonl");
-    let (events_text, events_present) = read_source(&events_path, "events.jsonl", &mut warnings);
-    let (agents, gates, event_tail, mut last_gate_passed) = match events_text {
-        Some(text) => {
-            let model = events::replay_infer(text.lines().map(str::to_owned), infer);
-            event_span_secs = event_span_of(&model);
-            let (agents, gates, tail, anchor, model_warnings) = event_views(model);
-            warnings.extend(model_warnings);
-            (agents, gates, tail, anchor)
-        }
-        None => (Vec::new(), Vec::new(), Vec::new(), None),
-    };
+    let (lines, events_present) = events::read_live_lines(&repo.join(".agentdash"), &mut warnings);
+    let model = events::replay_infer(lines.into_iter(), infer);
+    let event_span_secs = event_span_of(&model);
+    let (agents, gates, event_tail, mut last_gate_passed, model_warnings) = event_views(model);
+    warnings.extend(model_warnings);
     if contract_ok && last_gate_passed.is_none() {
         if let Some(wave) = active_wave.as_deref() {
             last_gate_passed = archived_wave_last_gate_passed(repo, wave);
@@ -560,13 +552,19 @@ fn build_wave(wave_dir: &Path, mut git: GitFacts, infer: bool) -> Dashboard {
             &mut last_gate_passed,
             &mut event_span_secs,
             &mut events_present,
-            &mut warnings,
         );
     }
 
     let mut generated_at = file_mtime_iso(&ledger_path).unwrap_or_else(ts_now);
     if let Some(ref meta) = meta_json {
         apply_wave_meta_overrides(meta, &mut generated_at, &mut git);
+        if let Some(meta_warnings) = meta.get("warnings").and_then(serde_json::Value::as_array) {
+            for item in meta_warnings.iter().filter_map(serde_json::Value::as_str) {
+                if !item.is_empty() && !warnings.iter().any(|warning| warning == item) {
+                    warnings.push(item.to_owned());
+                }
+            }
+        }
     }
 
     if !ledger_present && (events_present || git.present) {
@@ -648,7 +646,6 @@ fn hydrate_wave_from_meta(
     last_gate_passed: &mut Option<String>,
     event_span_secs: &mut Option<u64>,
     events_present: &mut bool,
-    warnings: &mut Vec<String>,
 ) {
     if let Some(gates_obj) = meta.get("gates").and_then(serde_json::Value::as_object) {
         if let Some(summary) = gates_obj
@@ -704,13 +701,6 @@ fn hydrate_wave_from_meta(
             .filter(|&s| s > 0)
     {
         *event_span_secs = Some(span);
-    }
-    if let Some(meta_warnings) = meta.get("warnings").and_then(serde_json::Value::as_array) {
-        for item in meta_warnings.iter().filter_map(serde_json::Value::as_str) {
-            if !item.is_empty() && !warnings.iter().any(|w| w == item) {
-                warnings.push(item.to_owned());
-            }
-        }
     }
     let meta_ev_count = meta
         .get("events_count")

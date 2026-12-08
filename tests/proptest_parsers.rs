@@ -5,7 +5,7 @@
 //! - 任意畸形输入解析**不 panic**(垃圾必 `None` 或可解析,绝不崩);
 //! - `±HH:MM` 本地偏移按绝对时刻折算正确;
 //! - `parse_fix_round` 残余 note 性质(前缀恰抑,残余 `trim` 后原样保留);
-//! - `gate_name` 词边界不变式(空白/`&&` 间隔可匹配,粘连/插词必拒);
+//! - gate: 普通 argv 空白可匹配,复合命令及非前缀拒绝。
 //! - `gate_name_with` 用户自定义表同词序列机 + 用户优先(W10-003);
 //! - `parse_custom_gates` 任意输入不 panic、合法长名截 40(W10-003);
 //! - `civil_from_days` / `days_from_civil` 互逆(Windows CI 专属,互逆对
@@ -99,9 +99,9 @@ proptest! {
         prop_assert_eq!(residual, rest.trim());
     }
 
-    /// P5a:六门词序列在任意纯空白间隔与 `&&` 链后段均可命中(空白形态不变式)。
+    /// P5a:六门支持普通 argv 空白,拒绝复合命令和引用内容。
     #[test]
-    fn gate_matches_across_blank_and_separator(ws in "[ \t\n]{1,3}") {
+    fn gate_matches_only_standalone_invocations(ws in "[ \t]{1,3}") {
         let cases = [
             ("cargo test", "cargo-test"),
             ("cargo clippy", "cargo-clippy"),
@@ -112,33 +112,35 @@ proptest! {
         ];
         for (cmd, name) in cases {
             let spaced = cmd.split(' ').collect::<Vec<_>>().join(&ws);
-            prop_assert_eq!(hook::gate_name(&spaced), Some(name), "纯空白间隔: {}", spaced);
+            let gate = hook::gate_name_with(&spaced, &[]);
+            prop_assert_eq!(gate.as_deref(), Some(name), "纯空白间隔: {}", spaced);
             let chained = format!("echo{ws}&&{ws}{spaced}");
-            prop_assert_eq!(hook::gate_name(&chained), Some(name), "&& 链后段: {}", chained);
+            prop_assert!(hook::gate_name_with(&chained, &[]).is_none(), "&& 链后段: {}", chained);
+            let quoted = format!("printf{ws}'{spaced}'");
+            prop_assert!(hook::gate_name_with(&quoted, &[]).is_none(), "引用文本: {}", quoted);
         }
     }
 
     /// P5b:粘连(`cargoxtest`)与插词(`cargo x test`)必拒——词边界完整性。
-    /// g1 排除独立词 `go`:`cargo go test` 文本上确含合法 `go test` 门(承
-    /// Python 参考的文本匹配语义,非缺陷,真值由下方点断言钉住);该例由
-    /// CI macOS 种子首抓,本机 256 案例未及(regex 策略下 `go` 低频)。
     #[test]
     fn gate_rejects_glued_or_interrupted_words(
-        g1 in "[a-z]{1,3}".prop_filter("exclude standalone `go`", |w| *w != "go"),
+        g1 in "[a-z]{1,3}",
         g2 in "[a-z]{1,3}",
     ) {
-        prop_assert_eq!(hook::gate_name(&format!("cargo{g1}test")), None);
-        prop_assert_eq!(hook::gate_name(&format!("cargo {g1} test")), None);
-        prop_assert_eq!(hook::gate_name(&format!("go {g1}build{g2} test")), None);
+        for command in [
+            format!("cargo{g1}test"),
+            format!("cargo {g1} test"),
+            format!("go {g1}build{g2} test"),
+        ] {
+            prop_assert!(hook::gate_name_with(&command, &[]).is_none(), "意外命中: {}", command);
+        }
     }
 
-    /// P7(W10-003):自定义 gate 表走**同一词序列机**——词边界语义与表来源
-    /// 无关(空白/`&&` 间隔可命中,粘连必拒),用户表先行(命中即用用户名),
-    /// 未命中回落内置。junk 同 P5b 排除 `go`。
+    /// P7(W10-003):自定义 gate 使用同一 argv 匹配规则,先于内置表。
     #[test]
     fn custom_table_word_sequence_invariants(
-        ws in "[ \t\n]{1,3}",
-        junk in "[a-z]{1,3}".prop_filter("exclude standalone `go`", |w| *w != "go"),
+        ws in "[ \t]{1,3}",
+        junk in "[a-z]{1,3}",
     ) {
         let custom = vec![hook::CustomGate {
             name: "ut".to_owned(),
@@ -148,7 +150,7 @@ proptest! {
         prop_assert_eq!(spaced.as_deref(), Some("ut"), "纯空白间隔: 用户词表命中");
         let chained_cmd = format!("echo{ws}&&{ws}pytest{ws}-q");
         let chained = hook::gate_name_with(&chained_cmd, &custom);
-        prop_assert_eq!(chained.as_deref(), Some("ut"), "&& 链后段: 用户词表命中");
+        prop_assert_eq!(chained.as_deref(), None, "&& 链后段: 用户词表也拒绝");
         let glued_cmd = format!("pytest{junk}q");
         let glued = hook::gate_name_with(&glued_cmd, &custom);
         prop_assert_eq!(glued.as_deref(), None, "粘连必拒(与内置同规)");
@@ -223,14 +225,6 @@ proptest! {
             prop_assert_eq!(archive::natural_wave_cmp(&a, &c), ab);
         }
     }
-}
-
-#[test]
-fn gate_textual_match_cargo_go_test_is_go_test() {
-    // W4-005 CI 发现的词边界真值钉版:门匹配是文本级的——`cargo go test`
-    // 中段独立词 `go` 与尾词 `test` 构成合法 `go-test` 门(生产语义正确,
-    // 首版 P5b 过宽断言误判为必拒)。
-    assert_eq!(hook::gate_name("cargo go test"), Some("go-test"));
 }
 
 // Windows 专属:民法互逆对只有该目标编译(days_from_civil 为 cfg(windows))。

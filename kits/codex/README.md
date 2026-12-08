@@ -26,9 +26,14 @@ Codex CLI 的 lifecycle hooks:`<repo>/.codex/hooks.json`(repo 级,项目需 trus
 ./install.sh [目标项目目录]
 ```
 
-行为:AGENTDASH.md 标记段幂等合入 `AGENTS.md` → `.codex/hooks.json` 注册
-(已存在他人钩子时**不吞用户文件**,备份 + 打印合并指引)→ gitignore 追加
-`.agentdash/`。
+先将当前源码构建的 `agentdash` 放入 `PATH`。安装器合并 `.codex/hooks.json`，
+保留用户钩子、匹配条件和元数据，并更新 `AGENTS.md` 标记段与 `.gitignore` 白名单。
+配置损坏或不可写时，安装失败并保留原文件。
+
+如果全局 AgentDash 插件已负责记录 Codex 事件，运行
+`./install.sh --global-plugin [目标项目目录]`。此模式移除可识别的项目级默认
+AgentDash 命令，保留带自定义字段的处理器和其他钩子。
+在 Codex 的 `/hooks` 中检查实际启用的钩子并完成信任审查。
 
 ## 与其他宿主共存
 

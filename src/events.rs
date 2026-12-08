@@ -1,12 +1,18 @@
 //! `events.jsonl` 事件流重放(W1-003)。
 //!
 //! 一行一 JSON(spec §4.2):`gate` / `agent` / `tool` 三类事件,hook 追加写入。
-//! 重放语义承 state.jsonl:身份首见、gate 后到状态覆盖先到;agent 以 `who` 为主键,
-//! `task` 是可选注记(宿主 `SubagentStop` 载荷天然无 task,hook 侧只发 who)。
+//! 门按宿主、会话与可选命令范围独立重放。子代理优先按宿主提供的 ID 归并，
+//! 旧行在原范围内按名称配对。
 //! `ts` 保留原串不做时区运算,乱序容忍 = 后到事件按到达序处理。
 //! 残缺行(非合法 JSON / 缺关键字段 / 未知 kind)一律丢弃并收集警告,绝不中断重放。
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{self, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+use std::time::SystemTime;
 
 use serde::Deserialize;
 
@@ -28,7 +34,7 @@ pub struct GateFoldTally {
     pub unknown: u64,
 }
 
-/// 验证门终态:同 gate 后到事件覆盖先到。
+/// 验证门终态：同一范围内以后到事件为准。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateState {
     Running,
@@ -43,11 +49,10 @@ pub enum GateState {
     },
 }
 
-/// 仍活跃的子代理:`dispatched` 按 `who` 首见入表(同 who 再派刷新 task 注记,
-/// host 保留首见不覆盖),`completed` 按 `who` 移除;`task`/`host` 为可选注记
-/// (host = 宿主归属,W7-001),有则带入显示,无则 [`None`]。
+/// 尚未明确完成的子代理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentEntry {
+    pub(crate) key: AgentKey,
     pub who: String,
     pub task: Option<String>,
     /// 首次 `dispatched` 事件的 `ts` 原串(缺省为空串)。
@@ -87,7 +92,7 @@ pub struct TailEntry {
 pub struct EventModel {
     /// 活跃 agent 表,按 `dispatched` 首见序排列。
     pub agents: Vec<AgentEntry>,
-    /// gate 终态(后态覆盖前态)。
+    /// 每个门名的汇总状态，未通过的范围优先显示。
     pub gates: HashMap<String, GateState>,
     /// tool 事件计数(仅 `end` 相位计数,按 `tool` 名累加)。
     pub tools: HashMap<String, u64>,
@@ -116,26 +121,156 @@ pub struct EventModel {
     pub gate_folds: BTreeMap<(String, String), GateFoldTally>,
 }
 
+/// 同一宿主内的会话。缺失字段归各自的遗留范围。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct EventScope {
+    pub(crate) host: Option<String>,
+    pub(crate) session: Option<String>,
+}
+
+impl EventScope {
+    pub(crate) fn new(host: Option<&str>, session: Option<&str>) -> Self {
+        Self {
+            host: canonical_host(host),
+            session: nonempty(session).map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GateKey {
+    pub(crate) name: String,
+    pub(crate) scope: EventScope,
+    pub(crate) command: Option<String>,
+}
+
+impl GateKey {
+    pub(crate) fn new(name: &str, scope: EventScope, command: Option<&str>) -> Self {
+        Self {
+            name: name.to_owned(),
+            scope,
+            command: nonempty(command).map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentKey {
+    scope: EventScope,
+    name: AgentName,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentName {
+    Id(String),
+    Legacy(String),
+}
+
+impl AgentKey {
+    pub(crate) fn new(
+        scope: EventScope,
+        agent_id: Option<&str>,
+        who: Option<&str>,
+    ) -> Option<Self> {
+        let name = if let Some(id) = nonempty(agent_id) {
+            AgentName::Id(id.to_owned())
+        } else {
+            AgentName::Legacy(nonempty(who)?.to_owned())
+        };
+        Some(Self { scope, name })
+    }
+}
+
 /// 一行一 JSON 的宽松事件形状:字段类型不符即整行判残缺。
-#[derive(Deserialize)]
-struct RawEvent {
-    kind: String,
-    ts: Option<String>,
-    gate: Option<String>,
-    state: Option<String>,
+#[derive(Debug, Deserialize)]
+pub(crate) struct RawEvent {
+    pub(crate) kind: String,
+    pub(crate) ts: Option<String>,
+    pub(crate) gate: Option<String>,
+    pub(crate) state: Option<String>,
     detail: Option<String>,
-    event: Option<String>,
+    pub(crate) event: Option<String>,
     phase: Option<String>,
     task: Option<String>,
     who: Option<String>,
     host: Option<String>,
     tool: Option<String>,
-    /// W11-004 stats:门折叠行的退出码证据(hook 落盘为数字或 `null`;
-    /// running 行无此字段)。`null`/缺失 = exit 不可知。
     exit: Option<serde_json::Value>,
-    /// ADE 归因:载荷自报时落盘;缺席兼容旧行。
-    #[allow(dead_code)]
     session_id: Option<String>,
+    gate_scope: Option<String>,
+    agent_id: Option<String>,
+}
+
+impl RawEvent {
+    fn scope(&self) -> EventScope {
+        EventScope::new(self.host.as_deref(), self.session_id.as_deref())
+    }
+
+    pub(crate) fn gate_key(&self) -> Option<GateKey> {
+        Some(GateKey::new(
+            self.gate.as_deref()?,
+            self.scope(),
+            self.gate_scope.as_deref(),
+        ))
+    }
+
+    pub(crate) fn agent_key(&self) -> Option<AgentKey> {
+        AgentKey::new(self.scope(), self.agent_id.as_deref(), self.who.as_deref())
+    }
+
+    fn agent_label(&self) -> Option<&str> {
+        nonempty(self.who.as_deref()).or_else(|| nonempty(self.agent_id.as_deref()))
+    }
+
+    pub(crate) fn completion_index<'a>(
+        &self,
+        entries: impl Iterator<Item = (&'a AgentKey, bool)>,
+        infer: bool,
+    ) -> Option<usize> {
+        let scope = self.scope();
+        let key = self.agent_key();
+        let legacy_agy = scope.host.as_deref() == Some("agy");
+        let mut agy_fallback = None;
+        let mut agy_ambiguous = false;
+        for (index, (entry, inferred)) in entries.enumerate() {
+            if let Some(ref key) = key {
+                if key == entry {
+                    return Some(index);
+                }
+                // Agy legacy completion rows report the child's session. Only
+                // use the name across sessions when it identifies one open row.
+                if legacy_agy
+                    && !inferred
+                    && entry.scope.host == scope.host
+                    && matches!(key.name, AgentName::Legacy(_))
+                    && entry.name == key.name
+                {
+                    agy_ambiguous |= agy_fallback.replace(index).is_some();
+                }
+            } else if infer && !inferred && matches!(entry.name, AgentName::Legacy(_)) {
+                if entry.scope == scope {
+                    return Some(index);
+                }
+                if legacy_agy && entry.scope.host == scope.host {
+                    agy_fallback.get_or_insert(index);
+                }
+            }
+        }
+        agy_fallback.filter(|_| !agy_ambiguous)
+    }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub(crate) fn canonical_host(host: Option<&str>) -> Option<String> {
+    let host = nonempty(host)?.to_ascii_lowercase();
+    Some(match host.as_str() {
+        "antigravity" => "agy".to_owned(),
+        "claude-code" => "claude".to_owned(),
+        _ => host,
+    })
 }
 
 /// 重放事件流:按到达序逐行折叠出模型(缺省开启无 who completed 配对
@@ -153,6 +288,7 @@ pub fn replay(lines: impl Iterator<Item = String>) -> EventModel {
 pub fn replay_infer(lines: impl Iterator<Item = String>, infer: bool) -> EventModel {
     let mut model = EventModel::default();
     let mut inferred_pairs = 0usize;
+    let mut gate_outcomes = HashMap::new();
     for (idx, line) in lines.enumerate() {
         let line_no = idx + 1;
         let trimmed = line.trim();
@@ -177,7 +313,7 @@ pub fn replay_infer(lines: impl Iterator<Item = String>, infer: bool) -> EventMo
             model.ts_max = Some(model.ts_max.map_or(secs, |max| max.max(secs)));
         }
         match raw.kind.as_str() {
-            "gate" => apply_gate(&mut model, raw, line_no),
+            "gate" => apply_gate(&mut model, &mut gate_outcomes, raw, line_no),
             "agent" => apply_agent(&mut model, raw, line_no, infer, &mut inferred_pairs),
             "tool" => apply_tool(&mut model, raw, line_no),
             other => model.warnings.push(format!(
@@ -185,6 +321,7 @@ pub fn replay_infer(lines: impl Iterator<Item = String>, infer: bool) -> EventMo
             )),
         }
     }
+    model.gates = summarize_gates(gate_outcomes);
     // 警告降频(W11-003;W12-delta A④ 双语化):凡发生推断配对,配对成功的逐行
     // 警告一律不发,回放收尾一条汇总(未配对的逐行警告照常在各自到达位)
     if inferred_pairs > 0 {
@@ -209,28 +346,65 @@ pub fn inferred_summary_warning(count: usize, lang_code: Option<&str>) -> String
     }
 }
 
-fn apply_gate(model: &mut EventModel, raw: RawEvent, line_no: usize) {
-    let Some(gate) = raw.gate else {
+fn apply_gate(
+    model: &mut EventModel,
+    outcomes: &mut HashMap<GateKey, (usize, GateState)>,
+    raw: RawEvent,
+    line_no: usize,
+) {
+    let Some(key) = raw.gate_key() else {
         model.warnings.push(format!(
             "line {line_no}: gate event with missing `gate`, line dropped"
         ));
         return;
     };
-    let (label, state) = match raw.state.as_deref() {
-        Some("running") => ("running", GateState::Running),
-        Some("passed") => (
-            "passed",
-            GateState::Passed {
-                detail: raw.detail.unwrap_or_default(),
-            },
-        ),
-        Some("failed") => (
+    let gate = key.name.clone();
+    let exit = raw.exit.as_ref().and_then(serde_json::Value::as_i64);
+    let detail = raw.detail.unwrap_or_default();
+    let (label, state) = match (raw.state.as_deref(), exit) {
+        (Some("running"), _) => ("running", GateState::Running),
+        (Some("passed"), Some(code)) if code != 0 => {
+            model.warnings.push(format!(
+                "line {line_no}: gate state `passed` conflicts with exit {code}"
+            ));
+            (
+                "failed",
+                GateState::Failed {
+                    detail: format!("exit {code}"),
+                    unknown: false,
+                },
+            )
+        }
+        (Some("passed"), None) if raw.exit.is_some() => {
+            model.warnings.push(format!(
+                "line {line_no}: gate state `passed` has an invalid exit code"
+            ));
+            (
+                "failed",
+                GateState::Failed {
+                    detail: "(invalid exit code)".to_owned(),
+                    unknown: true,
+                },
+            )
+        }
+        (Some("passed"), _) => ("passed", GateState::Passed { detail }),
+        (Some("failed"), Some(0)) => {
+            model.warnings.push(format!(
+                "line {line_no}: gate state `failed` conflicts with exit 0"
+            ));
+            (
+                "failed",
+                GateState::Failed {
+                    detail: "(conflicting exit code)".to_owned(),
+                    unknown: true,
+                },
+            )
+        }
+        (Some("failed"), _) => (
             "failed",
             GateState::Failed {
-                detail: raw.detail.unwrap_or_default(),
-                // W12-009:折叠无退出码证据(exit=null,W4-001 D1 路径)→
-                // unknown 置位,渲染层分第三态
-                unknown: !matches!(raw.exit, Some(serde_json::Value::Number(_))),
+                detail,
+                unknown: exit.is_none(),
             },
         ),
         _ => {
@@ -241,23 +415,18 @@ fn apply_gate(model: &mut EventModel, raw: RawEvent, line_no: usize) {
         }
     };
     let ts = raw.ts;
-    // 后态覆盖前态;生效行入事件尾(W4-002)
-    model.gates.insert(gate.clone(), state);
-    // W11-004 stats:生效门事件计入宿主使用率;终态折叠(passed/failed)
-    // 另按(门名, host)累计——failed 折叠按 exit 证据分流(有码 failed,
-    // 无码 unknown 即 W4-001 D1 的 `(exit unknown)` 路径);running 在途不算折叠
     let host = host_key(raw.host.as_deref());
     *model.host_events.entry(host.clone()).or_default() += 1;
     if label != "running" {
         let tally = model.gate_folds.entry((gate.clone(), host)).or_default();
-        if label == "passed" {
-            tally.passed += 1;
-        } else if matches!(raw.exit, Some(serde_json::Value::Number(_))) {
-            tally.failed += 1;
-        } else {
-            tally.unknown += 1;
+        match &state {
+            GateState::Passed { .. } => tally.passed += 1,
+            GateState::Failed { unknown: false, .. } => tally.failed += 1,
+            GateState::Failed { unknown: true, .. } => tally.unknown += 1,
+            GateState::Running => {}
         }
     }
+    outcomes.insert(key, (line_no, state));
     push_tail(
         &mut model.tail,
         "gate",
@@ -270,6 +439,33 @@ fn apply_gate(model: &mut EventModel, raw: RawEvent, line_no: usize) {
     if label == "passed" {
         model.last_gate_passed = ts;
     }
+}
+
+/// One row per gate. Preserve the most consequential outcome across scopes,
+/// and use arrival order to break ties.
+fn summarize_gates(outcomes: HashMap<GateKey, (usize, GateState)>) -> HashMap<String, GateState> {
+    fn severity(state: &GateState) -> u8 {
+        match state {
+            GateState::Passed { .. } => 0,
+            GateState::Running => 1,
+            GateState::Failed { unknown: true, .. } => 2,
+            GateState::Failed { unknown: false, .. } => 3,
+        }
+    }
+
+    let mut summary: HashMap<String, (usize, GateState)> = HashMap::new();
+    for (key, (line, state)) in outcomes {
+        let current = summary
+            .entry(key.name)
+            .or_insert_with(|| (line, state.clone()));
+        if (severity(&state), line) > (severity(&current.1), current.0) {
+            *current = (line, state);
+        }
+    }
+    summary
+        .into_iter()
+        .map(|(name, (_, state))| (name, state))
+        .collect()
 }
 
 /// 事件尾追加(W4-002):到达序 push,超 [`TAIL_CAP`] 截最旧。
@@ -292,26 +488,17 @@ fn apply_agent(
     infer: bool,
     inferred_pairs: &mut usize,
 ) {
-    // W11-004 stats:宿主键归一先行(AgentEntry.host 仍存行上原值不动);
-    // 生效 dispatched/completed(含推断配对)各计一次使用率,残缺行不计
     let host = host_key(raw.host.as_deref());
-    let Some(who) = raw.who else {
-        // W11-003:无 who 的 completed 在启发开启时配给最老在跑;其余缺 who
-        // 形态(dispatched / 未知 event / 启发关闭)照旧残缺丢弃
-        if infer && raw.event.as_deref() == Some("completed") {
-            infer_pair(model, raw, line_no, inferred_pairs, &host);
-        } else {
-            model.warnings.push(format!(
-                "line {line_no}: agent event with missing `who`, line dropped"
-            ));
-        }
-        return;
+    let key = raw.agent_key();
+    let warn_missing_who = |warnings: &mut Vec<String>| {
+        warnings.push(format!(
+            "line {line_no}: agent event with missing `who`, line dropped"
+        ));
     };
-    match raw.event.as_deref() {
-        Some("dispatched") => {
-            // 生效行先入尾(W4-002);who 主键:已在表中则刷新 task 注记
-            // (first_seen 保留首见),否则新条目入表;task 缺省记 None
-            // (宿主 SubagentStop 载荷天然无 task)
+
+    match (raw.event.as_deref(), key) {
+        (Some("dispatched"), Some(key)) => {
+            let who = raw.agent_label().unwrap_or_default().to_owned();
             push_tail(
                 &mut model.tail,
                 "agent",
@@ -319,74 +506,67 @@ fn apply_agent(
                 "dispatched",
                 raw.ts.clone().unwrap_or_default(),
             );
-            match model.agents.iter_mut().find(|a| a.who == who) {
-                // host 保留首见(D2:再派刷新 task 注记不改归属);
-                // 再派复活(W11-003 / W12-delta A③):推断完成行回到真在跑,清回完成时刻
-                Some(entry) => {
-                    entry.task = raw.task;
-                    entry.inferred = false;
-                    entry.completed_at = None;
-                }
-                None => model.agents.push(AgentEntry {
+            if let Some(entry) = model.agents.iter_mut().find(|agent| agent.key == key) {
+                entry.who = who;
+                entry.task = raw.task;
+                entry.inferred = false;
+                entry.completed_at = None;
+            } else {
+                model.agents.push(AgentEntry {
+                    key,
                     who,
                     task: raw.task,
                     first_seen: raw.ts.unwrap_or_default(),
                     host: raw.host,
                     inferred: false,
                     completed_at: None,
-                }),
+                });
             }
-            *model.host_events.entry(host).or_default() += 1;
         }
-        // 按 who 移除(与 task 注记无关);未在册的 who(幽灵)静默忽略。
-        // 生效行入尾(W4-002)
-        Some("completed") => {
+        (Some("completed"), key) => {
+            let index = raw.completion_index(
+                model
+                    .agents
+                    .iter()
+                    .map(|entry| (&entry.key, entry.inferred)),
+                infer,
+            );
+            let who = match (key, index) {
+                (Some(_), Some(index)) => model.agents.remove(index).who,
+                (Some(_), None) => raw.agent_label().unwrap_or_default().to_owned(),
+                (None, Some(index)) => {
+                    let entry = &mut model.agents[index];
+                    entry.inferred = true;
+                    entry.completed_at = nonempty(raw.ts.as_deref()).map(str::to_owned);
+                    *inferred_pairs += 1;
+                    entry.who.clone()
+                }
+                (None, None) => {
+                    warn_missing_who(&mut model.warnings);
+                    return;
+                }
+            };
             push_tail(
                 &mut model.tail,
                 "agent",
-                who.clone(),
+                who,
                 "completed",
                 raw.ts.unwrap_or_default(),
             );
-            model.agents.retain(|a| a.who != who);
-            *model.host_events.entry(host).or_default() += 1;
         }
-        _ => model.warnings.push(format!(
-            "line {line_no}: agent event with unknown or missing `event`, line dropped"
-        )),
+        (_, None) => {
+            warn_missing_who(&mut model.warnings);
+            return;
+        }
+        _ => {
+            model.warnings.push(format!(
+                "line {line_no}: agent event with unknown or missing `event`, line dropped"
+            ));
+            return;
+        }
     }
-}
 
-/// 无 who 的 completed 配对启发(W11-003):配给**最老在跑**行(表首即
-/// 派发首见序,FIFO;已推断完成的行跳过,不再吃配对)。配对行标
-/// [`AgentEntry::inferred`](= 完成,不占在跑),事件尾以被配对 who 记一笔
-/// 生效 completed(匿名行由此落到具体 agent 的叙事序);无在跑可配 →
-/// 保持今天的逐行丢弃警告(汇总由 [`replay_infer`] 收尾统一出)。
-/// `host` = 匿名行自身宿主键(W11-004 stats:配对成功计一次使用率)。
-fn infer_pair(
-    model: &mut EventModel,
-    raw: RawEvent,
-    line_no: usize,
-    inferred_pairs: &mut usize,
-    host: &str,
-) {
-    let Some(entry) = model.agents.iter_mut().find(|agent| !agent.inferred) else {
-        model.warnings.push(format!(
-            "line {line_no}: agent event with missing `who`, line dropped"
-        ));
-        return;
-    };
-    entry.inferred = true;
-    entry.completed_at = raw.ts.clone().filter(|s| !s.is_empty());
-    *inferred_pairs += 1;
-    *model.host_events.entry(host.to_owned()).or_default() += 1;
-    push_tail(
-        &mut model.tail,
-        "agent",
-        entry.who.clone(),
-        "completed",
-        raw.ts.unwrap_or_default(),
-    );
+    *model.host_events.entry(host).or_default() += 1;
 }
 
 fn apply_tool(model: &mut EventModel, raw: RawEvent, line_no: usize) {
@@ -420,4 +600,95 @@ fn host_key(host: Option<&str>) -> String {
         Some(host) => host.to_owned(),
         None => UNKNOWN_HOST.to_owned(),
     }
+}
+
+/// Snapshot both retained generations in append order. Retry if the rotated
+/// file changes during the read, so a concurrent rename cannot hide a generation.
+pub(crate) fn read_live_lines(dir: &Path, warnings: &mut Vec<String>) -> (Vec<String>, bool) {
+    let rotated = dir.join("events.jsonl.1");
+    let current = dir.join("events.jsonl");
+    let mut before = generation_stamp(&rotated);
+    for attempt in 0..3 {
+        let old = fs::read_to_string(&rotated);
+        let new = fs::read_to_string(&current);
+        let after = generation_stamp(&rotated);
+        if before == after || attempt == 2 {
+            if before != after {
+                warnings.push("event files changed during read".to_owned());
+            }
+            let (old, old_present) = event_source(old, "events.jsonl.1", warnings);
+            let (new, new_present) = event_source(new, "events.jsonl", warnings);
+            return (merge_generations(&old, &new), old_present || new_present);
+        }
+        before = after;
+    }
+    unreachable!("final read attempt returns")
+}
+
+#[derive(PartialEq, Eq)]
+struct GenerationStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn generation_stamp(path: &Path) -> Option<GenerationStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(GenerationStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        device: metadata.dev(),
+        #[cfg(unix)]
+        inode: metadata.ino(),
+    })
+}
+
+fn event_source(
+    result: io::Result<String>,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> (String, bool) {
+    match result {
+        Ok(text) => (text, true),
+        Err(error) if error.kind() == ErrorKind::NotFound => (String::new(), false),
+        Err(error) => {
+            warnings.push(format!("{label} unreadable: {error}"));
+            (String::new(), true)
+        }
+    }
+}
+
+fn merge_generations(old: &str, new: &str) -> Vec<String> {
+    let old_seam: Vec<&str> = old
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(64)
+        .collect();
+    let new_seam: Vec<(usize, &str)> = new
+        .lines()
+        .enumerate()
+        .map(|(index, line)| (index, line.trim()))
+        .filter(|(_, line)| !line.is_empty())
+        .take(64)
+        .collect();
+    let overlap = (1..=old_seam.len().min(new_seam.len()))
+        .rev()
+        .find(|&count| {
+            old_seam[..count]
+                .iter()
+                .rev()
+                .zip(&new_seam[..count])
+                .all(|(old, (_, new))| old == new)
+        });
+    let skip = overlap.map_or(0, |count| new_seam[count - 1].0 + 1);
+    old.lines()
+        .chain(new.lines().skip(skip))
+        .map(str::to_owned)
+        .collect()
 }

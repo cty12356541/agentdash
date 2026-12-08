@@ -163,6 +163,7 @@ fn digest_is_plain_text_and_pins_all_sections_in_order() {
         "agentdash · W25 并行车道冲刺",
         "✓2 ▶1 ·2 ⚑0 ⊘1 · 2 agents · 09-13T08:30",
         "✗ test · 2 failed",
+        "▶ lint",
         "▶ alice [codex] · 冲 W10 · 09-13T08:30",
         "▶ bob",
         "⊘ T3 orphan 上界",
@@ -178,13 +179,12 @@ fn digest_is_plain_text_and_pins_all_sections_in_order() {
             .position(|line| line.starts_with(mark))
             .unwrap_or_else(|| panic!("节标记 {mark} 应上板: {out}"))
     };
-    assert!(pos("✗ ") < pos("▶ "), "失败门节先于在跑 agent 节");
-    assert!(pos("▶ ") < pos("⊘ "), "在跑 agent 节先于 blocked 节");
+    assert!(pos("✗ ") < pos("▶ alice"), "失败门节先于在跑 agent 节");
+    assert!(pos("▶ alice") < pos("⊘ "), "在跑 agent 节先于 blocked 节");
     assert!(pos("⊘ ") < pos("✓ "), "blocked 节先于 done 节");
     assert!(pos("✓ ") < pos("⚠ "), "done 节先于警告节");
-    // 非本视图内容零残留:passed/running 门、active/pending 任务、分隔线
+    // 非本视图内容零残留:passed 门、active/pending 任务、分隔线
     assert!(!out.contains("build"), "passed 门不上摘要: {out}");
-    assert!(!out.contains("lint"), "running 门不上摘要: {out}");
     assert!(!out.contains("T2"), "active 任务不上摘要: {out}");
     assert!(!out.contains("T5"), "pending 任务不上摘要: {out}");
     assert!(!out.contains('═') && !out.contains('─'), "无区块分隔线");
@@ -251,7 +251,7 @@ fn needs_attention_matches_failed_gate_or_blocked_only() {
         "无失败门无 blocked 无警告 → false"
     );
     dash.gates = vec![gate("run", GateStatus::Running)];
-    assert!(!digest_needs_attention(&dash), "running 门不触发 --strict");
+    assert!(digest_needs_attention(&dash), "running 门触发 --strict");
     dash.gates = vec![gate(
         "build",
         GateStatus::Passed {
@@ -532,4 +532,46 @@ fn cli_strict_exits_one_on_warnings_while_non_strict_exits_zero() {
         Some(0),
         "损坏台账不带 --strict 恒退 0"
     );
+}
+
+#[test]
+fn cli_strict_replays_rotated_failure_until_the_matching_scope_passes() {
+    let repo = TempDir::new("rotated-scopes");
+    let path = repo.path().to_str().unwrap();
+    let dir = repo.path().join(".agentdash");
+    fs::write(dir.join("ledger.json"), CLEAN_LEDGER).unwrap();
+    let failure = r#"{"kind":"gate","gate":"test","state":"failed","exit":1,"detail":"exit 1","host":"codex","session_id":"A","gate_scope":"workspace","ts":"2026-09-13T10:01:00Z"}"#;
+    let seam = r#"{"kind":"tool","tool":"bash","phase":"end"}"#;
+    let other_pass = r#"{"kind":"gate","gate":"test","state":"passed","exit":0,"host":"codex","session_id":"B","gate_scope":"workspace","ts":"2026-09-13T10:02:00Z"}"#;
+    let live = dir.join("events.jsonl");
+    fs::write(dir.join("events.jsonl.1"), format!("{failure}\n{seam}\n\n")).unwrap();
+    let rotated_only = run(&["render", "digest", "--strict", path]);
+    assert_eq!(rotated_only.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rotated_only.stdout).contains("✗ test · exit 1"));
+    fs::write(&live, format!("\t{seam}\n{other_pass}\n")).unwrap();
+    let output = run(&["render", "digest", "--strict", path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("✗ test · exit 1"));
+
+    let retry = r#"{"kind":"gate","gate":"test","state":"running","host":"codex","session_id":"A","gate_scope":"workspace","ts":"2026-09-13T10:03:00Z"}"#;
+    fs::write(&live, format!("{seam}\n{other_pass}\n{retry}\n")).unwrap();
+    let output = run(&["render", "digest", "--strict", path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("▶ test"));
+
+    let pass = r#"{"kind":"gate","gate":"test","state":"passed","exit":0,"host":"codex","session_id":"A","gate_scope":"workspace","ts":"2026-09-13T10:00:00Z"}"#;
+    fs::write(&live, format!("{seam}\n{other_pass}\n{retry}\n{pass}\n")).unwrap();
+    assert_eq!(
+        run(&["render", "digest", "--strict", path]).status.code(),
+        Some(0)
+    );
+
+    fs::write(
+        dir.join("events.jsonl.1"),
+        format!("{failure}\nmalformed\n{seam}\n"),
+    )
+    .unwrap();
+    let output = run(&["render", "digest", "--strict", path]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("line 2: invalid JSON"));
 }
